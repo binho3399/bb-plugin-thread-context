@@ -71,7 +71,7 @@ async function sampleMemory(): Promise<{
 
 function run(command: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(command, args, { timeout: 5000 }, (error, _stderr, stdout) => {
+    execFile(command, args, { timeout: 5000 }, (error, stdout) => {
       if (error) reject(error);
       else resolve(stdout);
     });
