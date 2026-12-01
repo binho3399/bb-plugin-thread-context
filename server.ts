@@ -9,11 +9,23 @@ export default function plugin(bb: BbPluginApi) {
   bb.rpc.register(rpcContract, {
     metrics: async ({ environmentId }) => {
       const environment = await bb.sdk.environments.get({ environmentId });
-      return host.call(
-        "sample",
-        { diskPath: environment.path ?? null },
-        { hostId: environment.hostId },
-      );
+      const [metrics, threads] = await Promise.all([
+        host.call(
+          "sample",
+          { diskPath: environment.path ?? null },
+          { hostId: environment.hostId },
+        ),
+        bb.sdk.threads.list({ hostId: environment.hostId, limit: 100 }),
+      ]);
+      const running = threads
+        .filter(
+          (thread) =>
+            thread.status === "active" ||
+            thread.status === "starting" ||
+            thread.status === "stopping",
+        )
+        .map((thread) => thread.title ?? thread.titleFallback ?? thread.id);
+      return { ...metrics, threads: { running, open: threads.length } };
     },
   });
 }

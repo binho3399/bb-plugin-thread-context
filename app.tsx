@@ -125,6 +125,31 @@ function Bar({ label, used, total }: { label: string; used: number; total: numbe
   );
 }
 
+/** Names of the threads currently running a turn on this machine. */
+function ThreadsLine({ threads }: { threads: { running: string[]; open: number } }) {
+  const shown = threads.running.slice(0, 3);
+  return (
+    <div
+      className="flex min-w-0 flex-col gap-0.5 text-xs"
+      title={threads.running.join("\n")}
+    >
+      <span className="text-muted-foreground">
+        {threads.running.length} running / {threads.open} open
+      </span>
+      {shown.map((title) => (
+        <span key={title} className="truncate pl-2 text-muted-foreground">
+          • {title}
+        </span>
+      ))}
+      {threads.running.length > shown.length && (
+        <span className="pl-2 text-muted-foreground">
+          +{threads.running.length - shown.length} more
+        </span>
+      )}
+    </div>
+  );
+}
+
 function useMachineMetrics(environmentId: string | null) {
   const query = experimental_useRpcQuery({
     contract: rpcContract,
@@ -159,7 +184,11 @@ function MachineSection({ environment }: ExperimentalThreadContextCardProps) {
   return (
     <InfoSection
       label="Machine"
-      accessory={<span className="truncate text-xs text-muted-foreground">{data.hostname}</span>}
+      accessory={
+        <span className="ml-2 truncate text-xs font-normal text-muted-foreground">
+          {data.hostname}
+        </span>
+      }
     >
       <div className="flex items-center gap-3 py-2">
         <CpuDonut cores={data.cores} />
@@ -167,6 +196,7 @@ function MachineSection({ environment }: ExperimentalThreadContextCardProps) {
           <Bar label="RAM" used={data.ram.used} total={data.ram.total} />
           <Bar label="Swap" used={data.swap.used} total={data.swap.total} />
           <Bar label="Disk" used={data.disk.used} total={data.disk.total} />
+          <ThreadsLine threads={data.threads} />
         </div>
       </div>
     </InfoSection>
