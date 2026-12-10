@@ -19,6 +19,8 @@ export interface ListeningScanResult {
   listeners: ListeningSocket[];
   /** True when the OS reported a LISTEN socket whose owning PID could not be resolved (e.g. root-owned on Linux). */
   hasUnresolvedListener: boolean;
+  /** True when the underlying OS scanner timed out or failed to execute. */
+  scanFailed?: boolean;
 }
 
 export interface ProcessInfo {
@@ -81,7 +83,7 @@ const SIGNAL_PRIORITY: Record<MatchSignal, number> = {
 const MAX_ANCESTOR_DEPTH = 8;
 const MAX_KILL_ANCESTOR_DEPTH = 10;
 const EXEC_MAX_BUFFER = 10 * 1024 * 1024;
-const EXEC_TIMEOUT_MS = 3000;
+const EXEC_TIMEOUT_MS = 5000;
 
 const MAX_REPORTED_PORTS = 200;
 const MAX_REPORTED_PIDS = 64;
@@ -109,6 +111,37 @@ const SHELL_BASE_NAMES = new Set([
   "dash",
   "ash",
 ]);
+
+const WORKSPACE_AGENT_NAMES = new Set([
+  "claude",
+  "claude-code",
+  "codex",
+  "pi",
+  "opencode",
+  "aider",
+  "gemini-cli",
+  "goose",
+  "cline",
+  "amp",
+  "cursor-agent",
+  "agy_acp_server",
+  "agy_acp_server.par",
+  "localharness_external",
+]);
+
+const WORKSPACE_AGENT_SUBSTRINGS = [
+  "@anthropic-ai/claude-code",
+  "claude-code",
+  "@earendil-works/pi-coding-agent",
+  "pi-antigravity-acp-provider",
+  "agy_acp_server",
+  "/agy-acp/",
+  "localharness_external",
+  "@openai/codex",
+  "/.pi/agent/",
+  "opencode-ai",
+  "aider-chat",
+];
 
 const CODING_AGENTS_AND_EDITORS = new Set([
   "claude",
@@ -380,6 +413,11 @@ export function isPathInsideRoot(candidate: string, root: string): boolean {
   if (!normRoot || normRoot === "/") return false;
   const normCandidate = normalizePath(candidate);
   if (!normCandidate) return false;
+  if (process.platform === "darwin") {
+    const lowerCandidate = normCandidate.toLowerCase();
+    const lowerRoot = normRoot.toLowerCase();
+    return lowerCandidate === lowerRoot || lowerCandidate.startsWith(`${lowerRoot}/`);
+  }
   return normCandidate === normRoot || normCandidate.startsWith(`${normRoot}/`);
 }
 
@@ -405,21 +443,24 @@ const RIGHT_BOUNDARY_RE = /[\/\s"':,;)\]}&|><]/;
  */
 export function cmdlineMatchesAnyRoot(cmdline: string, roots: string[]): boolean {
   if (!cmdline || roots.length === 0) return false;
+  const caseInsensitive = process.platform === "darwin";
+  const haystack = caseInsensitive ? cmdline.toLowerCase() : cmdline;
   for (const rawRoot of roots) {
     const root = normalizePath(rawRoot);
     if (!root || root === "/") continue;
+    const needle = caseInsensitive ? root.toLowerCase() : root;
     let searchFrom = 0;
-    while (searchFrom <= cmdline.length - root.length) {
-      const idx = cmdline.indexOf(root, searchFrom);
+    while (searchFrom <= haystack.length - needle.length) {
+      const idx = haystack.indexOf(needle, searchFrom);
       if (idx === -1) break;
-      const end = idx + root.length;
+      const end = idx + needle.length;
 
       const leftOk =
         idx === 0 ||
-        LEFT_BOUNDARY_RE.test(cmdline[idx - 1]) ||
-        (idx >= 7 && cmdline.slice(idx - 7, idx) === "file://");
+        LEFT_BOUNDARY_RE.test(haystack[idx - 1]) ||
+        (idx >= 7 && haystack.slice(idx - 7, idx) === "file://");
 
-      const rightOk = end === cmdline.length || RIGHT_BOUNDARY_RE.test(cmdline[end]);
+      const rightOk = end === haystack.length || RIGHT_BOUNDARY_RE.test(haystack[end]);
 
       if (leftOk && rightOk) return true;
       searchFrom = idx + 1;
@@ -927,6 +968,38 @@ function stripScriptExt(name: string): string {
   return name.replace(/\.(mjs|cjs|js|ts|mts|cts|py|rb|sh)$/i, "");
 }
 
+const GENERIC_ENTRY_SCRIPT_NAMES = new Set([
+  "cli",
+  "index",
+  "main",
+  "bin",
+  "run",
+  "start",
+  "server",
+  "app",
+]);
+
+function extractPackageNameFromScriptPath(scriptPath: string): string | null {
+  const normalized = path.posix.normalize(scriptPath.replace(/\\/g, "/"));
+  const nodeModulesMatch = normalized.match(
+    /(?:^|\/)node_modules\/(?:@[^/]+\/)?([^/]+)\//,
+  );
+  if (nodeModulesMatch && nodeModulesMatch[1] && nodeModulesMatch[1] !== ".bin") {
+    return nodeModulesMatch[1];
+  }
+  const parentBinMatch = normalized.match(/\/([^/]+)\/s?bin\/[^/]+$/);
+  if (
+    parentBinMatch &&
+    parentBinMatch[1] &&
+    parentBinMatch[1] !== "usr" &&
+    parentBinMatch[1] !== "local" &&
+    parentBinMatch[1] !== "opt"
+  ) {
+    return parentBinMatch[1];
+  }
+  return null;
+}
+
 /**
  * Extract a concise, human-friendly display name from a full command line.
  */
@@ -996,16 +1069,27 @@ export function extractProcessName(command: string, fallbackComm?: string): stri
       const binMatch = tok.match(/(?:node_modules\/\.bin|\/s?bin)\/([^/]+)$/);
       if (binMatch) {
         const toolName = stripScriptExt(binMatch[1]);
-        if (toolName) return toolName;
+        if (toolName) {
+          if (GENERIC_ENTRY_SCRIPT_NAMES.has(toolName.toLowerCase())) {
+            const pkgName = extractPackageNameFromScriptPath(tok);
+            if (pkgName) return pkgName;
+          }
+          return toolName;
+        }
       }
       if (tok.includes("/node_modules/")) {
         const base = stripScriptExt(path.basename(tok));
         if (KNOWN_NODE_TOOLS.has(base.toLowerCase())) {
           return base;
         }
-        const pkgMatch = tok.match(/\/node_modules\/(?:@[^/]+\/)?([^/]+)\//);
-        if (pkgMatch && KNOWN_NODE_TOOLS.has(pkgMatch[1].toLowerCase())) {
-          return pkgMatch[1];
+        const pkgName = extractPackageNameFromScriptPath(tok);
+        if (pkgName) {
+          if (
+            KNOWN_NODE_TOOLS.has(pkgName.toLowerCase()) ||
+            GENERIC_ENTRY_SCRIPT_NAMES.has(base.toLowerCase())
+          ) {
+            return pkgName;
+          }
         }
       }
       break;
@@ -1065,6 +1149,35 @@ export function isExcludedFromOpenFileMatch(
     if (OPEN_FILE_EXCLUDED_EXACT.has(firstTokenBase)) return true;
     const extracted = extractProcessName(args, proc?.comm).toLowerCase();
     if (OPEN_FILE_EXCLUDED_EXACT.has(extracted)) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Returns true for coding-agent / ACP supervisor processes (e.g. `pi`, `claude`,
+ * `codex`, `agy_acp_server.par`, `localharness_external`) that belong to a
+ * specific workspace, as distinct from login shells, terminal emulators, IDEs,
+ * or OS daemons.
+ */
+export function isWorkspaceAgentProcess(proc: ProcessInfo | undefined): boolean {
+  if (!proc) return false;
+  const commLower = normalizeProcessBaseName(proc.comm);
+  if (WORKSPACE_AGENT_NAMES.has(commLower)) return true;
+
+  const args = proc.args ?? "";
+  if (!args) return false;
+  const argsLower = args.toLowerCase();
+  for (const marker of WORKSPACE_AGENT_SUBSTRINGS) {
+    if (argsLower.includes(marker)) return true;
+  }
+
+  const tokens = tokenizeCommand(args);
+  if (tokens.length > 0) {
+    const firstBase = normalizeProcessBaseName(tokens[0]);
+    if (WORKSPACE_AGENT_NAMES.has(firstBase)) return true;
+    const extracted = extractProcessName(args, proc.comm).toLowerCase();
+    if (WORKSPACE_AGENT_NAMES.has(extracted)) return true;
   }
 
   return false;
@@ -1427,6 +1540,24 @@ export function attributeListeners(params: {
     else byPgid.set(proc.pgid, [proc]);
   }
 
+  const homeNorm = normalizePath(homedir());
+  const isNeutralCwd = (cwd: string | undefined): boolean => {
+    if (!cwd) return true;
+    const norm = normalizePath(cwd);
+    return (
+      !norm ||
+      norm === "/" ||
+      norm === "/tmp" ||
+      norm === "/private/tmp" ||
+      (Boolean(homeNorm) && norm === homeNorm)
+    );
+  };
+  const hasExternalProjectCwd = (pid: number): boolean => {
+    const cwd = signals.cwds.get(pid);
+    if (!cwd || isNeutralCwd(cwd)) return false;
+    return !isPathInsideAnyRoot(cwd, repoRoots);
+  };
+
   const pidSignalCache = new Map<number, MatchSignal | null>();
 
   const resolvePidSignal = (listener: ListeningSocket): MatchSignal | null => {
@@ -1434,11 +1565,6 @@ export function attributeListeners(params: {
     if (pidSignalCache.has(pid)) return pidSignalCache.get(pid) ?? null;
 
     const proc = processes.get(pid);
-    // Never list coding agents, BB/ACP runtimes, IDEs, shells, or OS daemons as repo ports.
-    if (proc && isInteractiveOrSystemProcess(proc, repoRoots)) {
-      pidSignalCache.set(pid, null);
-      return null;
-    }
 
     // 1–4. Direct signals: cwd, exe, cmdline, env
     const direct = getDirect(pid);
@@ -1447,9 +1573,11 @@ export function attributeListeners(params: {
       return direct;
     }
 
-    // 5. Ancestor walk up to depth 8 (traversing transient `-c` shells, stopping
-    //    before interactive/login shells, terminals, coding agents, and init/launchd)
+    // 5. Ancestor walk up to depth 8 (traversing transient `-c` shells and
+    //    workspace coding agents/ACP supervisors, while stopping before
+    //    interactive/login shells, terminals, IDEs, and init/launchd)
     if (proc) {
+      const childInOtherProject = hasExternalProjectCwd(pid);
       let curr = proc.ppid;
       const visited = new Set<number>([pid]);
       for (let depth = 0; depth < MAX_ANCESTOR_DEPTH; depth++) {
@@ -1459,6 +1587,14 @@ export function attributeListeners(params: {
         if (!anc) break;
         if (isInteractiveOrSystemProcess(anc, repoRoots)) {
           if (isNonInteractiveDashCShell(anc)) {
+            if (getDirect(curr)) {
+              pidSignalCache.set(pid, "ancestor");
+              return "ancestor";
+            }
+            curr = anc.ppid;
+            continue;
+          }
+          if (!childInOtherProject && isWorkspaceAgentProcess(anc)) {
             if (getDirect(curr)) {
               pidSignalCache.set(pid, "ancestor");
               return "ancestor";
@@ -1476,17 +1612,24 @@ export function attributeListeners(params: {
       }
 
       // 6. Non-system process group sibling check
-      if (proc.pgid > 1) {
+      if (proc.pgid > 1 && !childInOtherProject) {
         const siblings = byPgid.get(proc.pgid) ?? [];
         const groupHasSystemLeader = siblings.some(
           (s) =>
             s.pid === proc.pgid &&
-            (protectedPids.has(s.pid) || isInteractiveOrSystemProcess(s, repoRoots)),
+            (protectedPids.has(s.pid) ||
+              (isInteractiveOrSystemProcess(s, repoRoots) &&
+                !isWorkspaceAgentProcess(s))),
         );
         if (!groupHasSystemLeader) {
           for (const sibling of siblings) {
             if (sibling.pid === pid || protectedPids.has(sibling.pid)) continue;
-            if (isInteractiveOrSystemProcess(sibling, repoRoots)) continue;
+            if (
+              isInteractiveOrSystemProcess(sibling, repoRoots) &&
+              !isWorkspaceAgentProcess(sibling)
+            ) {
+              continue;
+            }
             if (getDirect(sibling.pid)) {
               pidSignalCache.set(pid, "pgid");
               return "pgid";
@@ -1553,7 +1696,15 @@ export function selectPidsForOpenFileScan(params: {
       continue;
     }
     const cwd = cwds.get(l.pid);
-    if (cwd && normalizePath(cwd) !== "/") continue;
+    const normCwd = cwd ? normalizePath(cwd) : "";
+    if (
+      normCwd &&
+      normCwd !== "/" &&
+      normCwd !== "/tmp" &&
+      normCwd !== "/private/tmp"
+    ) {
+      continue;
+    }
     result.add(l.pid);
   }
   return Array.from(result);
@@ -1847,7 +1998,12 @@ function execCommandAllowExit(
   command: string,
   args: string[],
   timeout = EXEC_TIMEOUT_MS,
-): Promise<{ stdout: string; code: number | null; failedToSpawn: boolean }> {
+): Promise<{
+  stdout: string;
+  code: number | null;
+  failedToSpawn: boolean;
+  timedOut: boolean;
+}> {
   return new Promise((resolve) => {
     execFile(
       command,
@@ -1856,13 +2012,16 @@ function execCommandAllowExit(
       (error, stdout) => {
         const out = typeof stdout === "string" ? stdout : "";
         if (!error) {
-          resolve({ stdout: out, code: 0, failedToSpawn: false });
+          resolve({ stdout: out, code: 0, failedToSpawn: false, timedOut: false });
           return;
         }
         const errCode = (error as NodeJS.ErrnoException).code;
         const failedToSpawn = errCode === "ENOENT" || errCode === "EACCES";
+        const timedOut = Boolean(
+          error.killed || error.signal === "SIGTERM" || error.signal === "SIGKILL",
+        );
         const exitCode = typeof error.code === "number" ? error.code : null;
-        resolve({ stdout: out, code: exitCode, failedToSpawn });
+        resolve({ stdout: out, code: exitCode, failedToSpawn, timedOut });
       },
     );
   });
@@ -1948,19 +2107,22 @@ async function listListeningSocketsWithMeta(
 ): Promise<ListeningScanResult> {
   if (process.platform === "darwin") {
     const tcpSpec = filterPort !== undefined ? `-iTCP:${filterPort}` : "-iTCP";
-    const { stdout } = await execCommandAllowExit("lsof", [
+    const res = await execCommandAllowExit("lsof", [
       "-nP",
       tcpSpec,
       "-sTCP:LISTEN",
       "-F",
       "pcnPT",
     ]);
-    const parsed = parseLsofListeners(stdout);
+    if ((res.timedOut || res.failedToSpawn) && !res.stdout.trim()) {
+      return { listeners: [], hasUnresolvedListener: false, scanFailed: true };
+    }
+    const parsed = parseLsofListeners(res.stdout);
     const listeners =
       filterPort !== undefined
         ? parsed.filter((s) => s.port === filterPort)
         : parsed;
-    return { listeners, hasUnresolvedListener: false };
+    return { listeners, hasUnresolvedListener: false, scanFailed: res.timedOut };
   }
 
   if (process.platform === "linux") {
@@ -2064,9 +2226,10 @@ function collectCandidateSignalPids(
       const anc = processes.get(curr);
       if (!anc) break;
       if (isInteractiveOrSystemProcess(anc)) {
-        // Traverse through non-interactive `-c` shells so parents like `npm run dev`
-        // or `nodemon` above `sh -c` get their cwd/exe/env fetched too.
-        if (isNonInteractiveDashCShell(anc)) {
+        // Traverse through non-interactive `-c` shells and workspace coding agents
+        // so parents like `npm run dev`, `nodemon`, `pi`, or `agy_acp_server`
+        // get their cwd/exe/env fetched for child attribution.
+        if (isNonInteractiveDashCShell(anc) || isWorkspaceAgentProcess(anc)) {
           candidates.add(curr);
           curr = anc.ppid;
           continue;
@@ -2083,11 +2246,16 @@ function collectCandidateSignalPids(
     }
   }
 
-  // Include non-system PGID siblings so detached group attribution checks cwd/exe/env too.
+  // Include non-system PGID siblings (and workspace agents) so detached group attribution checks cwd/exe/env too.
   if (pgids.size > 0) {
     for (const proc of processes.values()) {
       if (proc.pgid <= 1 || !pgids.has(proc.pgid)) continue;
-      if (protectedPids.has(proc.pid) || isInteractiveOrSystemProcess(proc)) continue;
+      if (
+        protectedPids.has(proc.pid) ||
+        (isInteractiveOrSystemProcess(proc) && !isWorkspaceAgentProcess(proc))
+      ) {
+        continue;
+      }
       candidates.add(proc.pid);
     }
   }
@@ -2219,6 +2387,7 @@ async function inspectRepoListeners(
 ): Promise<{
   listeners: ListeningSocket[];
   hasUnresolvedListener: boolean;
+  scanFailed: boolean;
   processes: Map<number, ProcessInfo>;
   protectedPids: Set<number>;
   signals: AttributionSignals;
@@ -2229,6 +2398,7 @@ async function inspectRepoListeners(
     snapshotProcessTable(),
   ]);
   const { listeners, hasUnresolvedListener } = scan;
+  const scanFailed = Boolean(scan.scanFailed) || processes.size === 0;
 
   const protectedPids = buildProtectedPids(process.pid, processes, process.ppid);
   const emptySignals: AttributionSignals = {
@@ -2242,6 +2412,7 @@ async function inspectRepoListeners(
     return {
       listeners,
       hasUnresolvedListener,
+      scanFailed,
       processes,
       protectedPids,
       signals: emptySignals,
@@ -2265,7 +2436,7 @@ async function inspectRepoListeners(
     signals,
   });
 
-  // Only scan open files for non-excluded unmatched listeners whose cwd is "/" or unknown.
+  // Only scan open files for non-excluded unmatched listeners whose cwd is "/", "/tmp", or unknown.
   const matchedPidSet = new Set(attributed.map((a) => a.pid));
   const unmatchedForOpenFiles = selectPidsForOpenFileScan({
     listeners,
@@ -2290,6 +2461,7 @@ async function inspectRepoListeners(
   return {
     listeners,
     hasUnresolvedListener,
+    scanFailed,
     processes,
     protectedPids,
     signals,
@@ -2302,23 +2474,38 @@ async function inspectRepoListeners(
 // ---------------------------------------------------------------------------
 
 /**
+ * Discover all listening TCP ports attributed to `repoPath`, along with a
+ * `scanFailed` indicator so callers can distinguish a real 0-port state from a
+ * transient OS command timeout/failure.
+ */
+export async function discoverRepoPortsWithMeta(
+  repoPath: string | null | undefined,
+): Promise<{ ports: RepoPort[]; scanFailed: boolean }> {
+  if (process.platform !== "darwin" && process.platform !== "linux") {
+    return { ports: [], scanFailed: false };
+  }
+  try {
+    const repoRoots = await resolveRepoRoots(repoPath);
+    if (repoRoots.length === 0) return { ports: [], scanFailed: false };
+    const { processes, attributed, scanFailed } = await inspectRepoListeners(repoRoots);
+    return {
+      ports: groupRepoPorts(attributed, processes),
+      scanFailed,
+    };
+  } catch {
+    return { ports: [], scanFailed: true };
+  }
+}
+
+/**
  * Discover all listening TCP ports attributed to `repoPath`.
  * Degrades gracefully to `[]` on unsupported platforms or errors.
  */
 export async function discoverRepoPorts(
   repoPath: string | null | undefined,
 ): Promise<RepoPort[]> {
-  if (process.platform !== "darwin" && process.platform !== "linux") {
-    return [];
-  }
-  try {
-    const repoRoots = await resolveRepoRoots(repoPath);
-    if (repoRoots.length === 0) return [];
-    const { processes, attributed } = await inspectRepoListeners(repoRoots);
-    return groupRepoPorts(attributed, processes);
-  } catch {
-    return [];
-  }
+  const { ports } = await discoverRepoPortsWithMeta(repoPath);
+  return ports;
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

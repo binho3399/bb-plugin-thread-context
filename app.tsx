@@ -26,6 +26,7 @@ import {
 /** Sorts above bb's own card sections; below the thread status card. */
 const GROUP = "0_machineResources";
 const POLL_MS = 2000;
+const BACKGROUND_POLL_MS = 5000;
 
 /** Green at idle, red at full load. */
 const loadColor = (percent: number) =>
@@ -170,16 +171,44 @@ function useMachineMetrics(environmentId: string | null) {
     input: { environmentId: environmentId ?? "" },
     enabled: environmentId !== null,
   });
-  // Keep polling while the section is mounted (it stays mounted when folded),
-  // but not in a hidden tab.
+  // Keep polling continuously (2s foreground, 5s background) so ports stay live
+  // even when BB runs in the background, and refetch immediately on focus/return.
   const refetch = useRef(query.refetch);
   refetch.current = query.refetch;
   useEffect(() => {
     if (!environmentId) return;
-    const timer = setInterval(() => {
-      if (!document.hidden) void refetch.current();
-    }, POLL_MS);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      if (timer) clearTimeout(timer);
+      const delay = document.hidden ? BACKGROUND_POLL_MS : POLL_MS;
+      timer = setTimeout(() => {
+        if (cancelled) return;
+        void Promise.resolve(refetch.current())
+          .catch(() => {})
+          .finally(scheduleNext);
+      }, delay);
+    };
+
+    const triggerImmediate = () => {
+      if (cancelled || document.hidden) return;
+      if (timer) clearTimeout(timer);
+      void Promise.resolve(refetch.current())
+        .catch(() => {})
+        .finally(scheduleNext);
+    };
+
+    scheduleNext();
+    document.addEventListener("visibilitychange", triggerImmediate);
+    window.addEventListener("focus", triggerImmediate);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", triggerImmediate);
+      window.removeEventListener("focus", triggerImmediate);
+    };
   }, [environmentId]);
   return query;
 }
@@ -375,14 +404,14 @@ function PortsSection({
     <div className="flex flex-col gap-1.5 border-t border-border/50 pt-2 pb-1">
       {ports.length === 0 ? (
         <div className="flex items-center justify-between gap-2 text-xs">
-          <span className="font-medium text-muted-foreground">Ports</span>
+          <span className="font-medium text-muted-foreground">Workspace ports</span>
           <span className="text-muted-foreground/70">0 listening</span>
         </div>
       ) : (
         <>
           <div className="flex items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-1.5">
-              <span className="font-medium text-muted-foreground">Ports</span>
+              <span className="font-medium text-muted-foreground">Workspace ports</span>
               <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-muted px-1.5 text-[10px] font-medium tabular-nums text-muted-foreground">
                 {ports.length}
               </span>
@@ -421,7 +450,7 @@ function PortsSection({
 
           <ul
             className="flex flex-col gap-1"
-            aria-label="Listening repository ports"
+            aria-label="Listening workspace ports"
           >
             {visible.map((port) => {
               const killing =
@@ -536,11 +565,21 @@ function MachineSection({ environment }: ExperimentalThreadContextCardProps) {
   const { data, error, refetch } = useMachineMetrics(environment?.id ?? null);
   if (!environment) return null;
   if (!data) {
-    return error ? (
+    return (
       <InfoSection label="Machine">
-        <Row icon="AlertTriangle" label="Couldn't load" title={error.message} />
+        {error ? (
+          <Row icon="AlertTriangle" label="Couldn't load" title={error.message} />
+        ) : (
+          <div className="flex flex-col gap-1.5 py-2 text-xs text-muted-foreground">
+            <span>Loading machine metrics…</span>
+            <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-2">
+              <span className="font-medium text-muted-foreground">Workspace ports</span>
+              <span className="text-muted-foreground/70">Scanning…</span>
+            </div>
+          </div>
+        )}
       </InfoSection>
-    ) : null;
+    );
   }
   return (
     <InfoSection

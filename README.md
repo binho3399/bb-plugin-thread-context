@@ -1,27 +1,34 @@
-# Machine Resources
+# Thread Context
 
-A BB plugin that shows live machine resources for the host a thread runs on,
-in the thread context card (requires the `threadContextCard` experiment):
+A BB plugin that adds live machine metrics and repository listening port
+controls to the thread context card (requires the `threadContextCard`
+experiment):
 
 - a donut chart of per-core CPU load, with the overall average in the center;
-- progress bars for RAM, swap and the disk holding the thread's checkout.
+- progress bars for RAM, swap, and the disk holding the thread's checkout;
+- active and open thread counts for the host machine;
+- workspace-scoped listening TCP ports (`Workspace ports`) with `orphan`
+  detection, per-port force-`Stop`, `Stop all`, and expandable overflow
+  (`See more`).
 
 ## How it works
 
 ```
 app.tsx  --rpc metrics({environmentId})-->  server.ts
 server.ts: environments.get -> hostId + path
-server.ts  --host call sample({diskPath})-->  host.ts on that machine's daemon
+server.ts  --host call sample({diskPath, repoPath})-->  host.ts on that machine's daemon
+app.tsx  --rpc killPort({environmentId, port})-->  server.ts -> host.ts
 ```
 
 The host entry samples `os.cpus()` deltas (per-core CPU), `/proc/meminfo`
-(Linux) or `vm_stat` + `sysctl vm.swapusage` (macOS) for RAM/swap, and
-`fs.statfs` of the environment path for disk. The card polls every 2 s while
-its tab is visible.
+(Linux) or `vm_stat` + `sysctl vm.swapusage` (macOS) for RAM/swap, `fs.statfs`
+for disk, and `lsof`/`ss`/`/proc` for all listening TCP ports attributed to the
+thread's active workspace. The card polls every 2 s in the foreground, keeps
+polling every 5 s in the background, and refreshes immediately on window focus.
 
 ## Development
 
-```
+```sh
 npm install --include=dev
 npm run typecheck && npm test
 bb plugin build
@@ -30,6 +37,6 @@ bb plugin install .            # from a checkout on the bb server machine
 
 Install from git on any host:
 
-```
-bb plugin install git:https://github.com/romandots/bb-plugin-machine-resources.git@^0.1.0
+```sh
+bb plugin install git:https://github.com/binho3399/bb-plugin-thread-context.git@^0.2.0
 ```

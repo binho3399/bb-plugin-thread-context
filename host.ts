@@ -5,7 +5,7 @@ import { readFile, statfs } from "node:fs/promises";
 import { homedir, totalmem, freemem, cpus, hostname } from "node:os";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { hostContract, type RepoPort } from "./lib/contract";
-import { discoverRepoPorts, forceKillRepoPort } from "./lib/ports";
+import { discoverRepoPortsWithMeta, forceKillRepoPort } from "./lib/ports";
 import {
   cpuPercents,
   meminfoUsage,
@@ -25,8 +25,12 @@ interface CpuSnapshot {
   at: number;
 }
 
+/** Grace window to retain last-known-good ports if an OS scan times out transiently. */
+const STALE_PORTS_GRACE_MS = 15_000;
+
 let lastSnapshot: CpuSnapshot | null = null;
 const inFlightPortScans = new Map<string, Promise<RepoPort[]>>();
+const lastGoodPortsByRepo = new Map<string, { ports: RepoPort[]; at: number }>();
 
 function discoverRepoPortsSingleFlight(
   repoPath: string | null | undefined,
@@ -34,8 +38,26 @@ function discoverRepoPortsSingleFlight(
   if (!repoPath) return Promise.resolve([]);
   const existing = inFlightPortScans.get(repoPath);
   if (existing) return existing;
-  const scan = discoverRepoPorts(repoPath)
-    .catch(() => [] as RepoPort[])
+  const scan = discoverRepoPortsWithMeta(repoPath)
+    .then(({ ports, scanFailed }) => {
+      const now = Date.now();
+      if (!scanFailed) {
+        lastGoodPortsByRepo.set(repoPath, { ports, at: now });
+        return ports;
+      }
+      const cached = lastGoodPortsByRepo.get(repoPath);
+      if (cached && now - cached.at <= STALE_PORTS_GRACE_MS) {
+        return cached.ports;
+      }
+      return ports;
+    })
+    .catch(() => {
+      const cached = lastGoodPortsByRepo.get(repoPath);
+      if (cached && Date.now() - cached.at <= STALE_PORTS_GRACE_MS) {
+        return cached.ports;
+      }
+      return [] as RepoPort[];
+    })
     .finally(() => {
       if (inFlightPortScans.get(repoPath) === scan) {
         inFlightPortScans.delete(repoPath);
@@ -128,5 +150,6 @@ export default experimental_defineHostEntry({
   dispose: async () => {
     lastSnapshot = null;
     inFlightPortScans.clear();
+    lastGoodPortsByRepo.clear();
   },
 });

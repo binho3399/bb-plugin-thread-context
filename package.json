@@ -1,14 +1,15 @@
 {
-  "name": "bb-plugin-machine-resources",
-  "version": "0.1.3",
+  "name": "bb-plugin-thread-context",
+  "version": "0.2.0",
   "type": "module",
+  "repository": "https://github.com/binho3399/bb-plugin-thread-context",
   "engines": {
     "bb": ">=0.50",
     "bbPluginSdk": ">=0.6.168 <1"
   },
   "bb": {
-    "name": "Machine Resources",
-    "description": "Live CPU, RAM, swap and disk usage of the machine a thread runs on, in the thread context card.",
+    "name": "Thread Context",
+    "description": "Monitor live per-core CPU, RAM, swap, disk, and workspace listening ports in the thread context card, and stop stuck dev servers.",
     "branding": {
       "icon": "Gauge"
     },
@@ -24,7 +25,9 @@
     "memory",
     "swap",
     "disk",
-    "thread-context-card",
+    "ports",
+    "dev-servers",
+    "orphan-processes",
     "system-resources"
   ],
   "bbMarketplace": {

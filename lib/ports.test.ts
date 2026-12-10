@@ -389,6 +389,16 @@ describe("extractProcessName", () => {
     expect(extractProcessName("/repo/target/debug/my-api --bind 0.0.0.0:8080")).toBe(
       "my-api",
     );
+    expect(
+      extractProcessName(
+        "node /repo/apps/mobile/node_modules/.bin/../expo/bin/cli start --web --port 8082",
+      ),
+    ).toBe("expo");
+    expect(
+      extractProcessName(
+        "node /repo/node_modules/@acme/dev-proxy/dist/cli.js --port 4000",
+      ),
+    ).toBe("dev-proxy");
     expect(extractProcessName("node /repo/server.js")).toBe("node");
   });
 });
@@ -540,7 +550,7 @@ describe("attributeListeners (7 signals, stale PWD guard, sh -c traversal, open-
     expect(selected.sort((a, b) => a - b)).toEqual([2, 3]);
   });
 
-  it("never lists coding agents or BB/ACP IPC listeners even when their cwd is inside the repo", () => {
+  it("includes coding agents and BB/ACP IPC listeners when their cwd is inside the workspace", () => {
     const processes = new Map<number, ProcessInfo>([
       [1, makeProc({ pid: 1, ppid: 0, pgid: 1, comm: "launchd", args: "/sbin/launchd" })],
       [50, makeProc({ pid: 50, ppid: 1, pgid: 50, comm: "node", args: "pi" })],
@@ -601,7 +611,91 @@ describe("attributeListeners (7 signals, stale PWD guard, sh -c traversal, open-
       },
     });
 
-    expect(attributed.map((a) => a.port)).toEqual([5173]);
+    expect(attributed.map((a) => a.port)).toEqual([50311, 50331, 50335, 5173]);
+  });
+
+  it("attributes background helper/MCP child of a workspace agent even when child chdirs to /tmp, without leaking another project's server", () => {
+    const processes = new Map<number, ProcessInfo>([
+      [1, makeProc({ pid: 1, ppid: 0, pgid: 1, comm: "launchd", args: "/sbin/launchd" })],
+      [
+        50,
+        makeProc({
+          pid: 50,
+          ppid: 1,
+          pgid: 50,
+          comm: "agy_acp_server.p",
+          args: "/Users/me/.local/opt/agy-acp/current/agy_acp_server.par",
+        }),
+      ],
+      [
+        51,
+        makeProc({
+          pid: 51,
+          ppid: 50,
+          pgid: 51,
+          comm: "node",
+          args: "node /usr/local/lib/mcp-helper.js --port 50401",
+        }),
+      ],
+      [
+        52,
+        makeProc({
+          pid: 52,
+          ppid: 50,
+          pgid: 52,
+          comm: "node",
+          args: "node /other-repo/server.js --port 50402",
+        }),
+      ],
+    ]);
+
+    const listeners: ListeningSocket[] = [
+      { pid: 51, port: 50401, address: "127.0.0.1" },
+      { pid: 52, port: 50402, address: "127.0.0.1" },
+    ];
+
+    const attributed = attributeListeners({
+      listeners,
+      processes,
+      repoRoots: ["/repo"],
+      protectedPids: new Set([0, 1]),
+      signals: {
+        cwds: new Map([
+          [50, "/repo"],
+          [51, "/tmp"],
+          [52, "/other-repo"],
+        ]),
+        exes: new Map(),
+        envs: new Map(),
+        openFiles: new Map(),
+      },
+    });
+
+    expect(attributed.map((a) => [a.port, a.matchedBy])).toEqual([
+      [50401, "ancestor"],
+    ]);
+  });
+
+  it("includes /tmp detached daemons in selectPidsForOpenFileScan", () => {
+    const processes = new Map<number, ProcessInfo>([
+      [1, makeProc({ pid: 1, comm: "worker", args: "worker --daemon" })],
+      [2, makeProc({ pid: 2, comm: "postgres", args: "postgres -D /var/lib/pg" })],
+    ]);
+    const selected = selectPidsForOpenFileScan({
+      listeners: [
+        { pid: 1, port: 9100, address: "127.0.0.1" },
+        { pid: 2, port: 5432, address: "127.0.0.1" },
+      ],
+      processes,
+      cwds: new Map([
+        [1, "/tmp"],
+        [2, "/var/lib/pg"],
+      ]),
+      repoRoots: ["/repo"],
+      protectedPids: new Set([0]),
+      alreadyMatchedPids: new Set(),
+    });
+    expect(selected).toEqual([1]);
   });
 });
 
