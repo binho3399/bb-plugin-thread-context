@@ -4,7 +4,8 @@ import { execFile } from "node:child_process";
 import { readFile, statfs } from "node:fs/promises";
 import { homedir, totalmem, freemem, cpus, hostname } from "node:os";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
-import { hostContract } from "./lib/contract";
+import { hostContract, type RepoPort } from "./lib/contract";
+import { discoverRepoPorts, forceKillRepoPort } from "./lib/ports";
 import {
   cpuPercents,
   meminfoUsage,
@@ -25,6 +26,24 @@ interface CpuSnapshot {
 }
 
 let lastSnapshot: CpuSnapshot | null = null;
+const inFlightPortScans = new Map<string, Promise<RepoPort[]>>();
+
+function discoverRepoPortsSingleFlight(
+  repoPath: string | null | undefined,
+): Promise<RepoPort[]> {
+  if (!repoPath) return Promise.resolve([]);
+  const existing = inFlightPortScans.get(repoPath);
+  if (existing) return existing;
+  const scan = discoverRepoPorts(repoPath)
+    .catch(() => [] as RepoPort[])
+    .finally(() => {
+      if (inFlightPortScans.get(repoPath) === scan) {
+        inFlightPortScans.delete(repoPath);
+      }
+    });
+  inFlightPortScans.set(repoPath, scan);
+  return scan;
+}
 
 const snapshotCpus = (): CpuSnapshot => ({
   cores: cpus().map(({ times }) => times),
@@ -81,8 +100,8 @@ function run(command: string, args: string[]): Promise<string> {
 export default experimental_defineHostEntry({
   contract: hostContract,
   handlers: {
-    sample: async ({ diskPath }) => {
-      const [cores, memory, disk] = await Promise.all([
+    sample: async ({ diskPath, repoPath }) => {
+      const [cores, memory, disk, ports] = await Promise.all([
         sampleCpu(),
         sampleMemory(),
         statfs(diskPath ?? homedir()).then((stats) =>
@@ -92,11 +111,22 @@ export default experimental_defineHostEntry({
             bsize: Number(stats.bsize),
           }),
         ),
+        discoverRepoPortsSingleFlight(repoPath ?? diskPath),
       ]);
-      return { hostname: hostname(), platform: process.platform, cores, ...memory, disk };
+      return {
+        hostname: hostname(),
+        platform: process.platform,
+        cores,
+        ...memory,
+        disk,
+        ports,
+      };
     },
+    killPort: async ({ port, repoPath, hintPids }) =>
+      forceKillRepoPort({ port, repoPath, hintPids }),
   },
   dispose: async () => {
     lastSnapshot = null;
+    inFlightPortScans.clear();
   },
 });

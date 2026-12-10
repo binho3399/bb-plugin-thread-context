@@ -9,10 +9,11 @@ export default function plugin(bb: BbPluginApi) {
   bb.rpc.register(rpcContract, {
     metrics: async ({ environmentId }) => {
       const environment = await bb.sdk.environments.get({ environmentId });
+      const envPath = environment.path ?? null;
       const [metrics, threads] = await Promise.all([
         host.call(
           "sample",
-          { diskPath: environment.path ?? null },
+          { diskPath: envPath, repoPath: envPath },
           { hostId: environment.hostId },
         ),
         bb.sdk.threads.list({ hostId: environment.hostId, limit: 100 }),
@@ -26,6 +27,14 @@ export default function plugin(bb: BbPluginApi) {
         )
         .map((thread) => thread.title ?? thread.titleFallback ?? thread.id);
       return { ...metrics, threads: { running, open: threads.length } };
+    },
+    killPort: async ({ environmentId, port, hintPids }) => {
+      const environment = await bb.sdk.environments.get({ environmentId });
+      return host.call(
+        "killPort",
+        { port, repoPath: environment.path ?? null, hintPids },
+        { hostId: environment.hostId },
+      );
     },
   });
 }
