@@ -8,8 +8,9 @@ experiment):
 - progress bars for RAM, swap, and the disk holding the thread's checkout;
 - active and open thread counts for the host machine;
 - workspace-scoped listening TCP ports (`Workspace ports`) with `orphan`
-  detection, per-port force-`Stop`, `Stop all`, and expandable overflow
-  (`See more`).
+  detection, per-port force-`Stop`, `Stop all`, expandable overflow
+  (`See more`), and an optional view-only `Show internal` toggle for protected
+  agent/IDE/app ports.
 
 ## How it works
 

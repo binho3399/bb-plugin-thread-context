@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-thread-context",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "repository": "https://github.com/binho3399/bb-plugin-thread-context",
   "engines": {
