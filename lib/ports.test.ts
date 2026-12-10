@@ -539,6 +539,70 @@ describe("attributeListeners (7 signals, stale PWD guard, sh -c traversal, open-
 
     expect(selected.sort((a, b) => a - b)).toEqual([2, 3]);
   });
+
+  it("never lists coding agents or BB/ACP IPC listeners even when their cwd is inside the repo", () => {
+    const processes = new Map<number, ProcessInfo>([
+      [1, makeProc({ pid: 1, ppid: 0, pgid: 1, comm: "launchd", args: "/sbin/launchd" })],
+      [50, makeProc({ pid: 50, ppid: 1, pgid: 50, comm: "node", args: "pi" })],
+      [
+        51,
+        makeProc({
+          pid: 51,
+          ppid: 50,
+          pgid: 51,
+          comm: "agy_acp_server.p",
+          args: "/Users/me/.local/opt/agy-acp/current/agy_acp_server.par",
+        }),
+      ],
+      [
+        52,
+        makeProc({
+          pid: 52,
+          ppid: 51,
+          pgid: 51,
+          comm: "localharness_ext",
+          args: "/Users/me/.local/opt/agy-acp/current/localharness_external",
+        }),
+      ],
+      [
+        53,
+        makeProc({
+          pid: 53,
+          ppid: 1,
+          pgid: 53,
+          comm: "node",
+          args: "node /repo/node_modules/.bin/vite --port 5173",
+        }),
+      ],
+    ]);
+
+    const listeners: ListeningSocket[] = [
+      { pid: 50, port: 50311, address: "127.0.0.1" },
+      { pid: 51, port: 50331, address: "127.0.0.1" },
+      { pid: 52, port: 50335, address: "127.0.0.1" },
+      { pid: 53, port: 5173, address: "127.0.0.1" },
+    ];
+
+    const attributed = attributeListeners({
+      listeners,
+      processes,
+      repoRoots: ["/repo"],
+      protectedPids: new Set([0, 1]),
+      signals: {
+        cwds: new Map([
+          [50, "/repo"],
+          [51, "/repo"],
+          [52, "/repo"],
+          [53, "/repo"],
+        ]),
+        exes: new Map(),
+        envs: new Map(),
+        openFiles: new Map(),
+      },
+    });
+
+    expect(attributed.map((a) => a.port)).toEqual([5173]);
+  });
 });
 
 describe("isOrphanedProcess", () => {

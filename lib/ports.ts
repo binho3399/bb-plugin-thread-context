@@ -124,6 +124,7 @@ const CODING_AGENTS_AND_EDITORS = new Set([
   "cursor-agent",
   "agy_acp_server",
   "agy_acp_server.par",
+  "localharness_external",
   "electron",
   "nvim",
   "vim",
@@ -154,6 +155,8 @@ const PROTECTED_AGENT_AND_IDE_SUBSTRINGS = [
   "@earendil-works/pi-coding-agent",
   "pi-antigravity-acp-provider",
   "agy_acp_server",
+  "/agy-acp/",
+  "localharness_external",
   "@openai/codex",
   "@get-bb/",
   "/.bb/runtime/",
@@ -1430,14 +1433,19 @@ export function attributeListeners(params: {
     const { pid } = listener;
     if (pidSignalCache.has(pid)) return pidSignalCache.get(pid) ?? null;
 
+    const proc = processes.get(pid);
+    // Never list coding agents, BB/ACP runtimes, IDEs, shells, or OS daemons as repo ports.
+    if (proc && isInteractiveOrSystemProcess(proc, repoRoots)) {
+      pidSignalCache.set(pid, null);
+      return null;
+    }
+
     // 1–4. Direct signals: cwd, exe, cmdline, env
     const direct = getDirect(pid);
     if (direct) {
       pidSignalCache.set(pid, direct);
       return direct;
     }
-
-    const proc = processes.get(pid);
 
     // 5. Ancestor walk up to depth 8 (traversing transient `-c` shells, stopping
     //    before interactive/login shells, terminals, coding agents, and init/launchd)
