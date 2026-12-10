@@ -6,11 +6,12 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   REPO_ENV_KEYS,
+  argsStartsWithAnyRoot,
   attributeListeners,
   buildProtectedPids,
   canRunFuserOnPort,
   cmdlineMatchesAnyRoot,
-  discoverRepoPorts,
+  discoverRepoPortsWithMeta,
   extractProcessName,
   forceKillRepoPort,
   groupRepoPorts,
@@ -21,12 +22,14 @@ import {
   isOrphanedProcess,
   isPathInsideRoot,
   isPidAlive,
+  isWorkspaceAgentProcess,
   isZombieProcess,
   normalizeListenAddress,
   parseLsofListeners,
   parseLsofPathsByFd,
   parseProcEnviron,
   parseProcNetTcp,
+  parsePsCommPaths,
   parsePsEnvOutput,
   parsePsTables,
   parseSsListeners,
@@ -305,6 +308,41 @@ describe("parsePsEnvOutput & parseProcEnviron", () => {
       PROJECT_ROOT: "/home/dev/my repo",
     });
   });
+
+  it("avoids mistaking CLI arguments like PROJECT_ROOT=/repo for environment entries", () => {
+    const psOut = [
+      "9001 node /other/server.js PROJECT_ROOT=/repo --port 3000 PWD=/other PATH=/usr/bin",
+      "9002 node /other/server.js PROJECT_ROOT=/repo /other/entry.js PWD=/other PATH=/usr/bin",
+      "9003 node /other/server.js -- PROJECT_ROOT=/repo PWD=/other PATH=/usr/bin",
+    ].join("\n");
+
+    // Without argsByPid heuristic:
+    const withoutArgs = parsePsEnvOutput(psOut);
+    expect(withoutArgs.get(9001)).toEqual({ PWD: "/other" });
+    expect(withoutArgs.get(9002)).toEqual({ PWD: "/other" });
+    expect(withoutArgs.get(9003)).toEqual({ PWD: "/other" });
+
+    // With exact argsByPid prefix stripping (even when PROJECT_ROOT=/repo is the final CLI arg):
+    const exactPsOut =
+      "9004 node /other/server.js PROJECT_ROOT=/repo PWD=/other PATH=/usr/bin";
+    const argsByPid = new Map<number, string>([
+      [9004, "node /other/server.js PROJECT_ROOT=/repo"],
+    ]);
+    const withArgs = parsePsEnvOutput(exactPsOut, argsByPid);
+    expect(withArgs.get(9004)).toEqual({ PWD: "/other" });
+  });
+
+  it("parses macOS ps -wwo pid=,comm= absolute executable paths and ignores rewritten titles", () => {
+    const stdout = [
+      " 101 /Users/me/repo/target/debug/my-server",
+      " 102 next-server (v15.1.0)",
+      " 103 /Users/me/My Project/bin/api (deleted)",
+    ].join("\n");
+    const exes = parsePsCommPaths(stdout);
+    expect(exes.get(101)).toBe("/Users/me/repo/target/debug/my-server");
+    expect(exes.get(102)).toBeUndefined();
+    expect(exes.get(103)).toBe("/Users/me/My Project/bin/api");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -335,6 +373,13 @@ describe("path boundary matching & resolveRepoRoots hardening", () => {
     expect(cmdlineMatchesAnyRoot("node /Users/me/repo-2/server.js", roots)).toBe(false);
     expect(cmdlineMatchesAnyRoot("node /Users/me/repository/server.js", roots)).toBe(false);
     expect(cmdlineMatchesAnyRoot("node /tmp/Users/me/repo/server.js", roots)).toBe(false);
+
+    expect(argsStartsWithAnyRoot("/Users/me/repo/bin/api --port 8080", roots)).toBe(true);
+    expect(argsStartsWithAnyRoot('"/Users/me/My Repo/bin/api" --port 8080', roots)).toBe(true);
+    expect(argsStartsWithAnyRoot("/Users/me/repo-2/bin/api", roots)).toBe(false);
+    if (process.platform === "darwin") {
+      expect(argsStartsWithAnyRoot("/users/me/REPO/bin/api", roots)).toBe(true);
+    }
   });
 
   it("rejects broad non-repo roots and symlinks resolving to / or broad roots", async () => {
@@ -399,7 +444,49 @@ describe("extractProcessName", () => {
         "node /repo/node_modules/@acme/dev-proxy/dist/cli.js --port 4000",
       ),
     ).toBe("dev-proxy");
-    expect(extractProcessName("node /repo/server.js")).toBe("node");
+    expect(
+      extractProcessName(
+        "node /repo/node_modules/@storybook/cli/bin/index.js dev -p 6006",
+      ),
+    ).toBe("storybook");
+    expect(extractProcessName("node /repo/server.js")).toBe("server.js");
+    expect(extractProcessName("node /repo/server.ts")).toBe("server.ts");
+    expect(
+      extractProcessName("node --experimental-strip-types /repo/server.ts --port 3000"),
+    ).toBe("server.ts");
+    expect(
+      extractProcessName('node -e "require(\'http\').createServer().listen(3000)"'),
+    ).toBe("node");
+    expect(extractProcessName("node")).toBe("node");
+    expect(extractProcessName("python3 manage.py runserver 0.0.0.0:8000")).toBe(
+      "manage.py",
+    );
+    expect(extractProcessName('python3 -c "import http.server"')).toBe("python3");
+    expect(extractProcessName("php artisan serve --port=8000")).toBe("artisan");
+    expect(extractProcessName("php -S 127.0.0.1:8000")).toBe("php");
+    expect(extractProcessName("bun run /repo/api.ts")).toBe("api.ts");
+    expect(extractProcessName("deno serve --port 8000 /repo/main.ts")).toBe("main.ts");
+    expect(extractProcessName("bundle exec rails s")).toBe("rails");
+    expect(
+      extractProcessName(
+        "ruby /Users/me/.rbenv/versions/3.2.0/bin/bundle exec puma -C config/puma.rb",
+      ),
+    ).toBe("puma");
+    expect(
+      extractProcessName(
+        "/Users/binho/Documents/my project/target/debug/my-server --port 8080",
+      ),
+    ).toBe("my-server");
+    expect(
+      extractProcessName(
+        "node /Users/binho/Documents/my project/node_modules/.bin/vite --port 5173",
+      ),
+    ).toBe("vite");
+    expect(
+      extractProcessName(
+        "/Users/binho/Library/Application Support/Figma/FigmaAgent.app/Contents/MacOS/figma_agent",
+      ),
+    ).toBe("figma_agent");
   });
 });
 
@@ -550,7 +637,7 @@ describe("attributeListeners (7 signals, stale PWD guard, sh -c traversal, open-
     expect(selected.sort((a, b) => a - b)).toEqual([2, 3]);
   });
 
-  it("includes coding agents and BB/ACP IPC listeners when their cwd is inside the workspace", () => {
+  it("excludes coding agents, ACP bridges, IDEs, OrbStack, and FigmaAgent while including real dev servers spawned by agents", () => {
     const processes = new Map<number, ProcessInfo>([
       [1, makeProc({ pid: 1, ppid: 0, pgid: 1, comm: "launchd", args: "/sbin/launchd" })],
       [50, makeProc({ pid: 50, ppid: 1, pgid: 50, comm: "node", args: "pi" })],
@@ -578,19 +665,119 @@ describe("attributeListeners (7 signals, stale PWD guard, sh -c traversal, open-
         53,
         makeProc({
           pid: 53,
-          ppid: 1,
+          ppid: 50,
           pgid: 53,
           comm: "node",
           args: "node /repo/node_modules/.bin/vite --port 5173",
         }),
       ],
+      [
+        54,
+        makeProc({
+          pid: 54,
+          ppid: 1,
+          pgid: 54,
+          comm: "node",
+          args: "node /usr/local/bin/claude --continue",
+        }),
+      ],
+      [
+        55,
+        makeProc({
+          pid: 55,
+          ppid: 54,
+          pgid: 55,
+          comm: "node",
+          args: "next-server (v15.1.0)",
+        }),
+      ],
+      [
+        56,
+        makeProc({
+          pid: 56,
+          ppid: 50,
+          pgid: 56,
+          comm: "node",
+          args: "node server.js",
+        }),
+      ],
+      [
+        57,
+        makeProc({
+          pid: 57,
+          ppid: 1,
+          pgid: 57,
+          comm: "Code Helper (Plugin)",
+          args: "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+        }),
+      ],
+      [
+        58,
+        makeProc({
+          pid: 58,
+          ppid: 1,
+          pgid: 58,
+          comm: "OrbStack",
+          args: "/Applications/OrbStack.app/Contents/MacOS/OrbStack",
+        }),
+      ],
+      [
+        59,
+        makeProc({
+          pid: 59,
+          ppid: 1,
+          pgid: 59,
+          comm: "figma_agent",
+          args: "/Users/binho/Library/Application Support/Figma/FigmaAgent.app/Contents/MacOS/figma_agent",
+        }),
+      ],
+      // Truncated OS comm with empty args (macOS 16-char / Linux 15-char)
+      [60, makeProc({ pid: 60, ppid: 1, pgid: 60, comm: "agy_acp_server.p", args: "" })],
+      [61, makeProc({ pid: 61, ppid: 1, pgid: 61, comm: "localharness_ex", args: "" })],
     ]);
+
+    // Verify OS comm truncation matching even with empty args
+    expect(isWorkspaceAgentProcess(processes.get(60))).toBe(true);
+    expect(isInteractiveOrSystemProcess(processes.get(60), ["/repo"])).toBe(true);
+    expect(isWorkspaceAgentProcess(processes.get(61))).toBe(true);
+    expect(isInteractiveOrSystemProcess(processes.get(61), ["/repo"])).toBe(true);
+    expect(isInteractiveOrSystemProcess(processes.get(58), ["/repo"])).toBe(true);
+    expect(isInteractiveOrSystemProcess(processes.get(59), ["/repo"])).toBe(true);
+    // Broadened macOS bundle regex catches /Library/... and /System/Library/CoreServices/...
+    expect(
+      isInteractiveOrSystemProcess(
+        makeProc({
+          pid: 62,
+          comm: "Helper",
+          args: "/Library/Application Support/Vendor/Helper.app/Contents/MacOS/Helper",
+        }),
+        ["/repo"],
+      ),
+    ).toBe(true);
+    expect(
+      isInteractiveOrSystemProcess(
+        makeProc({
+          pid: 63,
+          comm: "CoreHelper",
+          args: "/System/Library/CoreServices/CoreHelper.app/Contents/MacOS/CoreHelper",
+        }),
+        ["/repo"],
+      ),
+    ).toBe(true);
 
     const listeners: ListeningSocket[] = [
       { pid: 50, port: 50311, address: "127.0.0.1" },
       { pid: 51, port: 50331, address: "127.0.0.1" },
       { pid: 52, port: 50335, address: "127.0.0.1" },
       { pid: 53, port: 5173, address: "127.0.0.1" },
+      { pid: 54, port: 50340, address: "127.0.0.1" },
+      { pid: 55, port: 3000, address: "127.0.0.1" },
+      { pid: 56, port: 4000, address: "127.0.0.1" },
+      { pid: 57, port: 50350, address: "127.0.0.1" },
+      { pid: 58, port: 50360, address: "127.0.0.1" },
+      { pid: 59, port: 44950, address: "127.0.0.1" },
+      { pid: 60, port: 50370, address: "127.0.0.1" },
+      { pid: 61, port: 50371, address: "127.0.0.1" },
     ];
 
     const attributed = attributeListeners({
@@ -604,6 +791,14 @@ describe("attributeListeners (7 signals, stale PWD guard, sh -c traversal, open-
           [51, "/repo"],
           [52, "/repo"],
           [53, "/repo"],
+          [54, "/repo"],
+          [55, "/tmp"], // spawned by claude (54) -> attributed via ancestor!
+          [56, "/tmp"], // spawned by pi (50) -> attributed via ancestor!
+          [57, "/repo"],
+          [58, "/repo"],
+          [59, "/repo"],
+          [60, "/repo"],
+          [61, "/repo"],
         ]),
         exes: new Map(),
         envs: new Map(),
@@ -611,7 +806,115 @@ describe("attributeListeners (7 signals, stale PWD guard, sh -c traversal, open-
       },
     });
 
-    expect(attributed.map((a) => a.port)).toEqual([50311, 50331, 50335, 5173]);
+    expect(attributed.map((a) => [a.port, a.matchedBy])).toEqual([
+      [5173, "cwd"],
+      [3000, "ancestor"],
+      [4000, "ancestor"],
+    ]);
+
+    // When includeInternal is true, repo-attributed agents/IDEs/desktop apps are
+    // also surfaced as view-only (`internal: true`, `orphaned: false`) while
+    // workspace servers remain `internal: false`.
+    const withInternal = attributeListeners({
+      listeners,
+      processes,
+      repoRoots: ["/repo"],
+      protectedPids: new Set([0, 1]),
+      signals: {
+        cwds: new Map([
+          [50, "/repo"],
+          [51, "/repo"],
+          [52, "/repo"],
+          [53, "/repo"],
+          [54, "/repo"],
+          [55, "/tmp"],
+          [56, "/tmp"],
+          [57, "/repo"],
+          [58, "/repo"],
+          [59, "/repo"],
+          [60, "/repo"],
+          [61, "/repo"],
+        ]),
+        exes: new Map(),
+        envs: new Map(),
+        openFiles: new Map(),
+      },
+      includeInternal: true,
+    });
+
+    const internalPorts = withInternal
+      .filter((a) => a.internal)
+      .map((a) => a.port)
+      .sort((a, b) => a - b);
+    const workspacePorts = withInternal
+      .filter((a) => !a.internal)
+      .map((a) => a.port)
+      .sort((a, b) => a - b);
+
+    expect(workspacePorts).toEqual([3000, 4000, 5173]);
+    expect(internalPorts).toEqual([
+      44950, 50311, 50331, 50335, 50340, 50350, 50360, 50370, 50371,
+    ]);
+    // Internal processes are never marked orphaned.
+    expect(withInternal.filter((a) => a.internal).every((a) => !a.orphaned)).toBe(
+      true,
+    );
+  });
+
+  it("blocks cross-repo env vars (all REPO_ENV_KEYS) and incidental CLI path args when cwd is in another repo, while still allowing exe in repo", () => {
+    const processes = new Map<number, ProcessInfo>([
+      [1, makeProc({ pid: 1, ppid: 0, pgid: 1, comm: "launchd", args: "/sbin/launchd" })],
+      // Other repo server inheriting VIRTUAL_ENV / CARGO_MANIFEST_DIR / PROJECT_ROOT / GOPATH from /repo
+      [201, makeProc({ pid: 201, ppid: 1, comm: "python3", args: "python3 -m uvicorn app:app" })],
+      // Other repo server with incidental CLI path arg referencing /repo
+      [
+        202,
+        makeProc({
+          pid: 202,
+          ppid: 1,
+          comm: "node",
+          args: "node /other-repo/server.js --watch /repo/shared",
+        }),
+      ],
+      // Binary whose exe IS inside /repo even though cwd is external -> STILL allowed
+      [203, makeProc({ pid: 203, ppid: 1, comm: "my-api", args: "/repo/bin/my-api --port 8083" })],
+    ]);
+
+    const listeners: ListeningSocket[] = [
+      { pid: 201, port: 8081, address: "127.0.0.1" },
+      { pid: 202, port: 8082, address: "127.0.0.1" },
+      { pid: 203, port: 8083, address: "127.0.0.1" },
+    ];
+
+    const attributed = attributeListeners({
+      listeners,
+      processes,
+      repoRoots: ["/repo"],
+      protectedPids: new Set([0, 1]),
+      signals: {
+        cwds: new Map([
+          [201, "/other-repo"],
+          [202, "/other-repo"],
+          [203, "/other-repo"],
+        ]),
+        exes: new Map([[203, "/repo/bin/my-api"]]),
+        envs: new Map<number, Record<string, string>>([
+          [
+            201,
+            {
+              VIRTUAL_ENV: "/repo/.venv",
+              CARGO_MANIFEST_DIR: "/repo",
+              PROJECT_ROOT: "/repo",
+              GOPATH: "/repo/go",
+              npm_config_local_prefix: "/repo",
+            },
+          ],
+        ]),
+        openFiles: new Map(),
+      },
+    });
+
+    expect(attributed.map((a) => [a.port, a.matchedBy])).toEqual([[8083, "exe"]]);
   });
 
   it("attributes background helper/MCP child of a workspace agent even when child chdirs to /tmp, without leaking another project's server", () => {
@@ -676,26 +979,29 @@ describe("attributeListeners (7 signals, stale PWD guard, sh -c traversal, open-
     ]);
   });
 
-  it("includes /tmp detached daemons in selectPidsForOpenFileScan", () => {
+  it("includes /tmp and homedir() detached daemons in selectPidsForOpenFileScan", () => {
     const processes = new Map<number, ProcessInfo>([
       [1, makeProc({ pid: 1, comm: "worker", args: "worker --daemon" })],
       [2, makeProc({ pid: 2, comm: "postgres", args: "postgres -D /var/lib/pg" })],
+      [3, makeProc({ pid: 3, comm: "node", args: "node home-worker.js" })],
     ]);
     const selected = selectPidsForOpenFileScan({
       listeners: [
         { pid: 1, port: 9100, address: "127.0.0.1" },
         { pid: 2, port: 5432, address: "127.0.0.1" },
+        { pid: 3, port: 9101, address: "127.0.0.1" },
       ],
       processes,
       cwds: new Map([
         [1, "/tmp"],
         [2, "/var/lib/pg"],
+        [3, homedir()],
       ]),
       repoRoots: ["/repo"],
       protectedPids: new Set([0]),
       alreadyMatchedPids: new Set(),
     });
-    expect(selected).toEqual([1]);
+    expect(selected.sort((a, b) => a - b)).toEqual([1, 3]);
   });
 });
 
@@ -729,6 +1035,41 @@ describe("isOrphanedProcess", () => {
     expect(isOrphanedProcess(2002, processes, isDirect)).toBe(true);
     expect(isOrphanedProcess(3001, processes, isDirect)).toBe(false);
   });
+
+  it("traverses neutral wrappers (/usr/bin/env), respects repoRoots, and does not flag managed brew/system daemons as orphans", () => {
+    const processes = new Map<number, ProcessInfo>([
+      [1, makeProc({ pid: 1, ppid: 0, pgid: 1, comm: "launchd", args: "/sbin/launchd" })],
+      [500, makeProc({ pid: 500, ppid: 1, pgid: 500, comm: "-zsh", args: "-zsh" })],
+      // Orphaned via /usr/bin/env -> node
+      [4000, makeProc({ pid: 4000, ppid: 1, pgid: 4000, comm: "env", args: "/usr/bin/env PORT=3000 node server.js" })],
+      [4001, makeProc({ pid: 4001, ppid: 4000, pgid: 4001, comm: "node", args: "node /repo/server.js" })],
+      // Non-orphaned via -zsh -> /usr/bin/env -> node
+      [4100, makeProc({ pid: 4100, ppid: 500, pgid: 4100, comm: "env", args: "/usr/bin/env PORT=3001 node server.js" })],
+      [4101, makeProc({ pid: 4101, ppid: 4100, pgid: 4101, comm: "node", args: "node /repo/server.js" })],
+      // Managed brew services / launchd daemon (PPID=1) -> NOT orphaned
+      [
+        4200,
+        makeProc({
+          pid: 4200,
+          ppid: 1,
+          pgid: 4200,
+          comm: "postgres",
+          args: "/opt/homebrew/opt/postgresql@16/bin/postgres -D /opt/homebrew/var/postgresql@16",
+        }),
+      ],
+      // External GUI app parent -> NOT orphaned; repo-internal app parent (ppid=1) -> orphaned
+      [4300, makeProc({ pid: 4300, ppid: 1, pgid: 4300, comm: "MyApp", args: "/repo/Applications/MyApp.app/Contents/MacOS/MyApp" })],
+      [4301, makeProc({ pid: 4301, ppid: 4300, pgid: 4301, comm: "node", args: "node /repo/server.js" })],
+    ]);
+
+    const repoPids = new Set([4001, 4101, 4300, 4301]);
+    const isDirect = (pid: number) => repoPids.has(pid);
+
+    expect(isOrphanedProcess(4001, processes, isDirect, ["/repo"])).toBe(true);
+    expect(isOrphanedProcess(4101, processes, isDirect, ["/repo"])).toBe(false);
+    expect(isOrphanedProcess(4200, processes, isDirect, ["/repo"])).toBe(false);
+    expect(isOrphanedProcess(4301, processes, isDirect, ["/repo"])).toBe(true);
+  });
 });
 
 describe("groupRepoPorts", () => {
@@ -761,6 +1102,7 @@ describe("groupRepoPorts", () => {
         addresses: ["127.0.0.1", "::1"],
         orphaned: false,
         matchedBy: "cwd",
+        internal: false,
       },
       {
         port: 8000,
@@ -771,6 +1113,47 @@ describe("groupRepoPorts", () => {
         addresses: ["127.0.0.1", "::1"],
         orphaned: true,
         matchedBy: "cwd",
+        internal: false,
+      },
+    ]);
+  });
+
+  it("preserves view-only internal flag and prioritizes workspace ports before internal ports", () => {
+    const processes = new Map<number, ProcessInfo>([
+      [10, makeProc({ pid: 10, ppid: 1, pgid: 10, comm: "pi", args: "pi" })],
+      [20, makeProc({ pid: 20, ppid: 1, pgid: 20, comm: "node", args: "node /repo/node_modules/.bin/vite" })],
+    ]);
+
+    const ports = groupRepoPorts(
+      [
+        { pid: 10, port: 50583, address: "127.0.0.1", matchedBy: "cwd", orphaned: true, internal: true },
+        { pid: 20, port: 5173, address: "127.0.0.1", matchedBy: "cwd", orphaned: false, internal: false },
+      ],
+      processes,
+    );
+
+    expect(ports).toEqual([
+      {
+        port: 5173,
+        pid: 20,
+        pids: [20],
+        processName: "vite",
+        command: "node /repo/node_modules/.bin/vite",
+        addresses: ["127.0.0.1"],
+        orphaned: false,
+        matchedBy: "cwd",
+        internal: false,
+      },
+      {
+        port: 50583,
+        pid: 10,
+        pids: [10],
+        processName: "pi",
+        command: "pi",
+        addresses: ["127.0.0.1"],
+        orphaned: false,
+        matchedBy: "cwd",
+        internal: true,
       },
     ]);
   });
@@ -972,6 +1355,59 @@ describe("shell classification, coding-agent protection, planKillTargets & fuser
     });
     expect(pass3.targetPids).toEqual([201, 202]);
     expect(pass3.targetPids).not.toContain(200);
+  });
+
+  it("refuses to target interactive/agent/IDE/GUI processes even if passed directly as seedPids", () => {
+    const processes = new Map<number, ProcessInfo>([
+      [1, makeProc({ pid: 1, ppid: 0, pgid: 1, comm: "launchd", args: "/sbin/launchd" })],
+      [100, makeProc({ pid: 100, ppid: 1, pgid: 100, comm: "node", args: "pi" })],
+      [101, makeProc({ pid: 101, ppid: 1, pgid: 101, comm: "node", args: "node /usr/local/bin/claude" })],
+      [
+        102,
+        makeProc({
+          pid: 102,
+          ppid: 1,
+          pgid: 102,
+          comm: "agy_acp_server.p",
+          args: "/Users/me/.local/opt/agy-acp/current/agy_acp_server.par",
+        }),
+      ],
+      [
+        103,
+        makeProc({
+          pid: 103,
+          ppid: 1,
+          pgid: 103,
+          comm: "localharness_ext",
+          args: "/Users/me/.local/opt/agy-acp/current/localharness_external",
+        }),
+      ],
+      [104, makeProc({ pid: 104, ppid: 1, pgid: 104, comm: "OrbStack", args: "/Applications/OrbStack.app/Contents/MacOS/OrbStack" })],
+      [
+        105,
+        makeProc({
+          pid: 105,
+          ppid: 1,
+          pgid: 105,
+          comm: "figma_agent",
+          args: "/Users/binho/Library/Application Support/Figma/FigmaAgent.app/Contents/MacOS/figma_agent",
+        }),
+      ],
+      [106, makeProc({ pid: 106, ppid: 1, pgid: 106, comm: "-zsh", args: "-zsh" })],
+      [107, makeProc({ pid: 107, ppid: 1, pgid: 107, comm: "node", args: "node /repo/server.js" })],
+    ]);
+
+    const plan = planKillTargets({
+      seedPids: [100, 101, 102, 103, 104, 105, 106, 107],
+      processes,
+      protectedPids: new Set([0, 1]),
+      repoRoots: ["/repo"],
+      isRepoScopedPid: () => true,
+      escalateWrapperShells: true,
+    });
+
+    expect(plan.targetPids).toEqual([107]);
+    expect(plan.targetPgids).toEqual([107]);
   });
 
   it("looks past transient sh -c to kill repo reloader (nodemon -> sh -c -> node) while protecting -zsh", () => {
@@ -1185,7 +1621,8 @@ process.exit(0);
 
     await sleep(100);
 
-    const discovered = await discoverRepoPorts(tempDir);
+    const { ports: discovered, scanFailed } = await discoverRepoPortsWithMeta(tempDir);
+    expect(scanFailed).toBe(false);
     const match = discovered.find((p) => p.port === port);
     expect(match).toBeDefined();
     expect(match!.pids).toContain(pid);
@@ -1278,7 +1715,7 @@ setInterval(() => {}, 60000);
     expect(await canConnect(freePort)).toBe(false);
   }, 15000);
 
-  it("refuses to kill a port owned by a server running in a different directory (even with hintPids)", async () => {
+  it("refuses to kill a port owned by a server running in a different directory", async () => {
     const repoA = await mkdtemp(path.join(tmpdir(), "bb-ports-repo-a-"));
     const repoB = await mkdtemp(path.join(tmpdir(), "bb-ports-repo-b-"));
     cleanupDirs.add(repoA);
@@ -1315,7 +1752,6 @@ setInterval(() => {}, 60000);
     const killRes = await forceKillRepoPort({
       port,
       repoPath: repoA,
-      hintPids: [pid],
     });
     expect(killRes.stopped).toBe(false);
     expect(killRes.error).toMatch(/not owned/i);

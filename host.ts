@@ -4,7 +4,8 @@ import { execFile } from "node:child_process";
 import { readFile, statfs } from "node:fs/promises";
 import { homedir, totalmem, freemem, cpus, hostname } from "node:os";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
-import { hostContract, type RepoPort } from "./lib/contract";
+import { hostContract } from "./lib/contract";
+import { createPortScanCache } from "./lib/port-cache";
 import { discoverRepoPortsWithMeta, forceKillRepoPort } from "./lib/ports";
 import {
   cpuPercents,
@@ -25,47 +26,8 @@ interface CpuSnapshot {
   at: number;
 }
 
-/** Grace window to retain last-known-good ports if an OS scan times out transiently. */
-const STALE_PORTS_GRACE_MS = 15_000;
-
 let lastSnapshot: CpuSnapshot | null = null;
-const inFlightPortScans = new Map<string, Promise<RepoPort[]>>();
-const lastGoodPortsByRepo = new Map<string, { ports: RepoPort[]; at: number }>();
-
-function discoverRepoPortsSingleFlight(
-  repoPath: string | null | undefined,
-): Promise<RepoPort[]> {
-  if (!repoPath) return Promise.resolve([]);
-  const existing = inFlightPortScans.get(repoPath);
-  if (existing) return existing;
-  const scan = discoverRepoPortsWithMeta(repoPath)
-    .then(({ ports, scanFailed }) => {
-      const now = Date.now();
-      if (!scanFailed) {
-        lastGoodPortsByRepo.set(repoPath, { ports, at: now });
-        return ports;
-      }
-      const cached = lastGoodPortsByRepo.get(repoPath);
-      if (cached && now - cached.at <= STALE_PORTS_GRACE_MS) {
-        return cached.ports;
-      }
-      return ports;
-    })
-    .catch(() => {
-      const cached = lastGoodPortsByRepo.get(repoPath);
-      if (cached && Date.now() - cached.at <= STALE_PORTS_GRACE_MS) {
-        return cached.ports;
-      }
-      return [] as RepoPort[];
-    })
-    .finally(() => {
-      if (inFlightPortScans.get(repoPath) === scan) {
-        inFlightPortScans.delete(repoPath);
-      }
-    });
-  inFlightPortScans.set(repoPath, scan);
-  return scan;
-}
+const portCache = createPortScanCache(discoverRepoPortsWithMeta);
 
 const snapshotCpus = (): CpuSnapshot => ({
   cores: cpus().map(({ times }) => times),
@@ -133,7 +95,7 @@ export default experimental_defineHostEntry({
             bsize: Number(stats.bsize),
           }),
         ),
-        discoverRepoPortsSingleFlight(repoPath ?? diskPath),
+        portCache.discover(repoPath ?? diskPath),
       ]);
       return {
         hostname: hostname(),
@@ -144,12 +106,17 @@ export default experimental_defineHostEntry({
         ports,
       };
     },
-    killPort: async ({ port, repoPath, hintPids }) =>
-      forceKillRepoPort({ port, repoPath, hintPids }),
+    killPort: async ({ port, repoPath }) => {
+      portCache.invalidate(repoPath);
+      try {
+        return await forceKillRepoPort({ port, repoPath });
+      } finally {
+        portCache.invalidate(repoPath);
+      }
+    },
   },
   dispose: async () => {
     lastSnapshot = null;
-    inFlightPortScans.clear();
-    lastGoodPortsByRepo.clear();
+    portCache.dispose();
   },
 });

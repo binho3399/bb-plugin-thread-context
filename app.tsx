@@ -14,10 +14,14 @@ import { rpcContract, type RepoPort } from "./lib/contract";
 import {
   PORT_PREVIEW_LIMIT,
   formatKillButtonTitle,
+  formatKillException,
+  formatKillResultError,
   formatPortTooltip,
   formatStopAllButtonTitle,
   getVisiblePorts,
+  hasPendingPortKills,
   isPortKilling,
+  partitionPorts,
   summarizeKillFailures,
   type PortKillErrorBanner,
   type PortKillFailure,
@@ -27,6 +31,7 @@ import {
 const GROUP = "0_machineResources";
 const POLL_MS = 2000;
 const BACKGROUND_POLL_MS = 5000;
+const FOCUS_REFRESH_DEBOUNCE_MS = 250;
 
 /** Green at idle, red at full load. */
 const loadColor = (percent: number) =>
@@ -175,10 +180,12 @@ function useMachineMetrics(environmentId: string | null) {
   // even when BB runs in the background, and refetch immediately on focus/return.
   const refetch = useRef(query.refetch);
   refetch.current = query.refetch;
+  const lastImmediateRefreshAtRef = useRef(0);
   useEffect(() => {
     if (!environmentId) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let cancelled = false;
+    lastImmediateRefreshAtRef.current = 0;
 
     const scheduleNext = () => {
       if (cancelled) return;
@@ -194,6 +201,11 @@ function useMachineMetrics(environmentId: string | null) {
 
     const triggerImmediate = () => {
       if (cancelled || document.hidden) return;
+      const now = Date.now();
+      if (now - lastImmediateRefreshAtRef.current < FOCUS_REFRESH_DEBOUNCE_MS) {
+        return;
+      }
+      lastImmediateRefreshAtRef.current = now;
       if (timer) clearTimeout(timer);
       void Promise.resolve(refetch.current())
         .catch(() => {})
@@ -215,6 +227,51 @@ function useMachineMetrics(environmentId: string | null) {
 
 const KILL_ALL_CONCURRENCY = 4;
 
+function StopActionButton({
+  label,
+  busyLabel = "Stopping...",
+  busy,
+  disabled,
+  ariaLabel,
+  title,
+  onClick,
+}: {
+  label: string;
+  busyLabel?: string;
+  busy: boolean;
+  disabled: boolean;
+  ariaLabel: string;
+  title: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      aria-busy={busy}
+      aria-label={ariaLabel}
+      title={title}
+      onClick={onClick}
+      className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none ${
+        busy
+          ? "animate-pulse bg-destructive/10 text-destructive opacity-80"
+          : "text-muted-foreground hover:bg-destructive/15 hover:text-destructive disabled:opacity-50"
+      }`}
+    >
+      {!busy && (
+        <svg
+          viewBox="0 0 10 10"
+          className="h-2.5 w-2.5 shrink-0 fill-current"
+          aria-hidden="true"
+        >
+          <rect x="1.5" y="1.5" width="7" height="7" rx="1" />
+        </svg>
+      )}
+      <span>{busy ? busyLabel : label}</span>
+    </button>
+  );
+}
+
 function PortsSection({
   environmentId,
   ports,
@@ -225,6 +282,7 @@ function PortsSection({
   onPortKilled: () => Promise<void>;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [showInternal, setShowInternal] = useState(false);
   const [stoppingAll, setStoppingAll] = useState(false);
   const [killError, setKillError] = useState<PortKillErrorBanner | null>(null);
   const [refreshingPorts, setRefreshingPorts] = useState<Set<number>>(
@@ -233,6 +291,9 @@ function PortsSection({
   const envIdRef = useRef(environmentId);
   envIdRef.current = environmentId;
 
+  const { workspace: workspacePorts, internal: internalPorts } =
+    partitionPorts(ports);
+
   const killMutation = experimental_useRpcMutation({
     contract: rpcContract,
     method: "killPort",
@@ -240,29 +301,43 @@ function PortsSection({
 
   useEffect(() => {
     setExpanded(false);
+    setShowInternal(false);
     setStoppingAll(false);
     setKillError(null);
     setRefreshingPorts(new Set());
   }, [environmentId]);
 
   useEffect(() => {
-    if (ports.length <= PORT_PREVIEW_LIMIT && expanded) {
+    if (workspacePorts.length <= PORT_PREVIEW_LIMIT && expanded) {
       setExpanded(false);
     }
-  }, [ports.length, expanded]);
+  }, [workspacePorts.length, expanded]);
+
+  useEffect(() => {
+    if (internalPorts.length === 0 && showInternal) {
+      setShowInternal(false);
+    }
+  }, [internalPorts.length, showInternal]);
 
   useEffect(() => {
     if (
       killError &&
       !killError.ports.some((failedPort) =>
-        ports.some((p) => p.port === failedPort),
+        workspacePorts.some((p) => p.port === failedPort),
       )
     ) {
       setKillError(null);
     }
-  }, [ports, killError]);
+  }, [workspacePorts, killError]);
 
-  const { visible, hiddenCount, hasToggle } = getVisiblePorts(ports, expanded);
+  const { visible, hiddenCount, hasToggle } = getVisiblePorts(
+    workspacePorts,
+    expanded,
+  );
+  const hasPendingSingleKill = hasPendingPortKills(
+    killMutation.pendingInputs,
+    environmentId,
+  );
 
   const refreshAfterStop = async (
     requestEnvId: string,
@@ -298,6 +373,7 @@ function PortsSection({
   };
 
   const handleKill = async (port: RepoPort) => {
+    if (stoppingAll || port.internal) return;
     const requestEnvId = environmentId;
     setKillError((prev) =>
       prev && prev.ports.includes(port.port) ? null : prev,
@@ -306,7 +382,6 @@ function PortsSection({
       const result = await killMutation.mutate({
         environmentId: requestEnvId,
         port: port.port,
-        hintPids: port.pids,
       });
       if (envIdRef.current !== requestEnvId) return;
       if (result.stopped) {
@@ -317,31 +392,29 @@ function PortsSection({
       } else {
         setKillError({
           ports: [port.port],
-          message:
-            result.error ||
-            (result.remainingPids.length > 0
-              ? `Still listening (PID ${result.remainingPids.join(", ")})`
-              : "Could not stop listening process"),
+          message: formatKillResultError(result),
         });
+        if (result.killedPids.length > 0) {
+          await refreshAfterStop(requestEnvId, [port.port]);
+        }
       }
     } catch (err) {
       if (envIdRef.current !== requestEnvId) return;
-      const message = err instanceof Error ? err.message : String(err);
       setKillError({
         ports: [port.port],
-        message: message || "Failed to stop port",
+        message: formatKillException(err),
       });
     }
   };
 
   const handleKillAll = async () => {
-    if (stoppingAll || ports.length === 0) return;
+    if (stoppingAll || hasPendingSingleKill || workspacePorts.length === 0) return;
     const requestEnvId = environmentId;
-    const targets = [...ports];
+    const targets = [...workspacePorts];
     setStoppingAll(true);
     setKillError(null);
 
-    const stoppedPorts: number[] = [];
+    const portsToRefresh: number[] = [];
     const failures: PortKillFailure[] = [];
 
     try {
@@ -353,7 +426,6 @@ function PortsSection({
             killMutation.mutate({
               environmentId: requestEnvId,
               port: target.port,
-              hintPids: target.pids,
             }),
           ),
         );
@@ -364,32 +436,28 @@ function PortsSection({
           if (outcome.status === "fulfilled") {
             const result = outcome.value;
             if (result.stopped) {
-              stoppedPorts.push(target.port);
+              portsToRefresh.push(target.port);
             } else {
+              if (result.killedPids.length > 0) {
+                portsToRefresh.push(target.port);
+              }
               failures.push({
                 port: target.port,
-                message:
-                  result.error ||
-                  (result.remainingPids.length > 0
-                    ? `Still listening (PID ${result.remainingPids.join(", ")})`
-                    : "Could not stop listening process"),
+                message: formatKillResultError(result),
               });
             }
           } else {
-            const reason = outcome.reason;
-            const message =
-              reason instanceof Error ? reason.message : String(reason);
             failures.push({
               port: target.port,
-              message: message || "Failed to stop port",
+              message: formatKillException(outcome.reason),
             });
           }
         });
       }
 
       if (envIdRef.current !== requestEnvId) return;
-      if (stoppedPorts.length > 0) {
-        await refreshAfterStop(requestEnvId, stoppedPorts);
+      if (portsToRefresh.length > 0) {
+        await refreshAfterStop(requestEnvId, portsToRefresh);
       }
       if (envIdRef.current !== requestEnvId) return;
       setKillError(summarizeKillFailures(failures));
@@ -400,9 +468,11 @@ function PortsSection({
     }
   };
 
+  const showInternalToggleInFooter = internalPorts.length > 0 && !showInternal;
+
   return (
     <div className="flex flex-col gap-1.5 border-t border-border/50 pt-2 pb-1">
-      {ports.length === 0 ? (
+      {workspacePorts.length === 0 ? (
         <div className="flex items-center justify-between gap-2 text-xs">
           <span className="font-medium text-muted-foreground">Workspace ports</span>
           <span className="text-muted-foreground/70">0 listening</span>
@@ -413,38 +483,22 @@ function PortsSection({
             <div className="flex items-center gap-1.5">
               <span className="font-medium text-muted-foreground">Workspace ports</span>
               <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-muted px-1.5 text-[10px] font-medium tabular-nums text-muted-foreground">
-                {ports.length}
+                {workspacePorts.length}
               </span>
             </div>
-            {(ports.length >= 2 || stoppingAll) && (
-              <button
-                type="button"
-                disabled={stoppingAll}
-                aria-busy={stoppingAll}
-                aria-label={
+            {(workspacePorts.length >= 2 || stoppingAll) && (
+              <StopActionButton
+                label="Stop all"
+                busy={stoppingAll}
+                disabled={stoppingAll || hasPendingSingleKill}
+                ariaLabel={
                   stoppingAll
                     ? "Stopping all listening ports"
-                    : `Force kill all ${ports.length} listening ports`
+                    : `Stop all ${workspacePorts.length} listening ports`
                 }
-                title={formatStopAllButtonTitle(ports)}
+                title={formatStopAllButtonTitle(workspacePorts)}
                 onClick={() => void handleKillAll()}
-                className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none ${
-                  stoppingAll
-                    ? "animate-pulse bg-destructive/10 text-destructive opacity-80"
-                    : "text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
-                }`}
-              >
-                {!stoppingAll && (
-                  <svg
-                    viewBox="0 0 10 10"
-                    className="h-2.5 w-2.5 shrink-0 fill-current"
-                    aria-hidden="true"
-                  >
-                    <rect x="1.5" y="1.5" width="7" height="7" rx="1" />
-                  </svg>
-                )}
-                <span>{stoppingAll ? "Stopping..." : "Stop all"}</span>
-              </button>
+              />
             )}
           </div>
 
@@ -489,50 +543,102 @@ function PortsSection({
                       </span>
                     )}
                   </div>
-                  <button
-                    type="button"
+                  <StopActionButton
+                    label="Stop"
+                    busy={killing}
                     disabled={killing || stoppingAll}
-                    aria-busy={killing}
-                    aria-label={
+                    ariaLabel={
                       killing
-                        ? `Killing port ${port.port}`
-                        : `Force kill port ${port.port}`
+                        ? `Stopping port :${port.port}`
+                        : `Stop port :${port.port}`
                     }
                     title={formatKillButtonTitle(port)}
                     onClick={() => void handleKill(port)}
-                    className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none ${
-                      killing
-                        ? "animate-pulse bg-destructive/10 text-destructive opacity-80"
-                        : "text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
-                    }`}
-                  >
-                    {!killing && (
-                      <svg
-                        viewBox="0 0 10 10"
-                        className="h-2.5 w-2.5 shrink-0 fill-current"
-                        aria-hidden="true"
-                      >
-                        <rect x="1.5" y="1.5" width="7" height="7" rx="1" />
-                      </svg>
-                    )}
-                    <span>{killing ? "Killing..." : "Stop"}</span>
-                  </button>
+                  />
                 </li>
               );
             })}
           </ul>
+        </>
+      )}
 
-          {hasToggle && (
+      {(hasToggle || showInternalToggleInFooter) && (
+        <div className="flex items-center justify-between gap-2">
+          {hasToggle ? (
             <button
               type="button"
               onClick={() => setExpanded((prev) => !prev)}
               aria-expanded={expanded}
-              className="self-start rounded px-1 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="rounded px-1 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               {expanded ? "Show less" : `See more (+${hiddenCount})`}
             </button>
+          ) : (
+            <span />
           )}
-        </>
+          {showInternalToggleInFooter && (
+            <button
+              type="button"
+              onClick={() => setShowInternal(true)}
+              aria-expanded={false}
+              title="Show protected agent, IDE, and desktop app ports (view-only)"
+              className="rounded px-1 py-0.5 text-[11px] font-medium text-muted-foreground/80 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              {`Show internal (${internalPorts.length})`}
+            </button>
+          )}
+        </div>
+      )}
+
+      {showInternal && internalPorts.length > 0 && (
+        <div className="flex flex-col gap-1 border-t border-border/40 pt-1.5">
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="text-muted-foreground">
+              Internal ({internalPorts.length}) · view-only
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowInternal(false)}
+              aria-expanded={true}
+              className="rounded px-1 py-0.5 font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              Hide
+            </button>
+          </div>
+          <ul
+            className="flex max-h-44 flex-col gap-0.5 overflow-y-auto"
+            aria-label="Internal view-only ports"
+          >
+            {internalPorts.map((port) => (
+              <li
+                key={port.port}
+                className="flex min-w-0 items-center justify-between gap-2 rounded px-1 py-0.5 text-xs hover:bg-muted/40"
+              >
+                <div
+                  className="flex min-w-0 flex-1 items-center gap-1.5"
+                  title={formatPortTooltip(port)}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/45"
+                  />
+                  <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
+                    :{port.port}
+                  </span>
+                  <span className="min-w-0 truncate text-muted-foreground/80">
+                    {port.processName || "unknown"}
+                  </span>
+                </div>
+                <span
+                  className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+                  title="Protected internal process (agent/IDE/app) — view-only"
+                >
+                  internal
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
 
       {killError && (
@@ -585,9 +691,33 @@ function MachineSection({ environment }: ExperimentalThreadContextCardProps) {
     <InfoSection
       label="Machine"
       accessory={
-        <span className="ml-2 truncate text-xs font-normal text-muted-foreground">
-          {data.hostname}
-        </span>
+        <div className="ml-2 flex min-w-0 items-center gap-1.5 text-xs font-normal">
+          {error && (
+            <span
+              role="status"
+              title={
+                error.message
+                  ? `Refresh failed: ${error.message}`
+                  : "Refresh failed"
+              }
+              aria-label={
+                error.message
+                  ? `Refresh failed: ${error.message}`
+                  : "Refresh failed"
+              }
+              className="inline-flex shrink-0 items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-600 dark:text-amber-400"
+            >
+              <span
+                aria-hidden="true"
+                className="h-1.5 w-1.5 rounded-full bg-amber-500"
+              />
+              Stale
+            </span>
+          )}
+          <span className="truncate text-muted-foreground">
+            {data.hostname}
+          </span>
+        </div>
       }
     >
       <div className="flex items-center gap-3 py-2">
