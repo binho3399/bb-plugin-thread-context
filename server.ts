@@ -28,11 +28,11 @@ export default function plugin(bb: BbPluginApi) {
         .map((thread) => thread.title ?? thread.titleFallback ?? thread.id);
       return { ...metrics, threads: { running, open: threads.length } };
     },
-    killPort: async ({ environmentId, port, hintPids }) => {
+    killPort: async ({ environmentId, port }) => {
       const environment = await bb.sdk.environments.get({ environmentId });
       return host.call(
         "killPort",
-        { port, repoPath: environment.path ?? null, hintPids },
+        { port, repoPath: environment.path ?? null },
         { hostId: environment.hostId },
       );
     },

@@ -25,6 +25,8 @@ export const repoPortSchema = z.object({
   orphaned: z.boolean(),
   /** Signal that attributed this listener to the repository. */
   matchedBy: z.enum(["cwd", "cmdline", "exe", "env", "ancestor", "pgid", "open-file"]),
+  /** True when owned by a protected internal process (agent, ACP bridge, IDE, browser, desktop/VM app) — view-only. */
+  internal: z.boolean().optional(),
 });
 export type RepoPort = z.infer<typeof repoPortSchema>;
 
@@ -82,7 +84,6 @@ export const hostContract = {
       .object({
         port: z.number().int().min(1).max(65535),
         repoPath: z.string().min(1).nullable(),
-        hintPids: z.array(z.number().int().min(1)).max(64).optional(),
       })
       .strict(),
     output: killPortResultSchema,
@@ -100,7 +101,6 @@ export const rpcContract = {
       .object({
         environmentId: z.string().min(1),
         port: z.number().int().min(1).max(65535),
-        hintPids: z.array(z.number().int().min(1)).max(64).optional(),
       })
       .strict(),
     output: killPortResultSchema,

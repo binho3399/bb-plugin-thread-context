@@ -3,10 +3,14 @@ import type { RepoPort } from "./contract";
 import {
   PORT_PREVIEW_LIMIT,
   formatKillButtonTitle,
+  formatKillException,
+  formatKillResultError,
   formatPortTooltip,
   formatStopAllButtonTitle,
   getVisiblePorts,
+  hasPendingPortKills,
   isPortKilling,
+  partitionPorts,
   summarizeKillFailures,
 } from "./ports-ui";
 
@@ -167,14 +171,14 @@ describe("formatPortTooltip", () => {
 describe("formatKillButtonTitle", () => {
   it("uses singular PID for one listener", () => {
     expect(formatKillButtonTitle(makePort({ port: 3000, pids: [555] }))).toBe(
-      "Force kill port :3000 (PID 555)",
+      "Stop port :3000 (PID 555)",
     );
   });
 
   it("uses plural PIDs for multiple listeners", () => {
     expect(
       formatKillButtonTitle(makePort({ port: 3000, pids: [555, 556] })),
-    ).toBe("Force kill port :3000 (PIDs 555, 556)");
+    ).toBe("Stop port :3000 (PIDs 555, 556)");
   });
 });
 
@@ -204,11 +208,37 @@ describe("isPortKilling", () => {
   });
 });
 
+describe("hasPendingPortKills", () => {
+  it("returns false when no mutations are pending", () => {
+    expect(hasPendingPortKills([], "env_1")).toBe(false);
+  });
+
+  it("checks whether any pending mutation belongs to environmentId", () => {
+    const pending = [{ environmentId: "env_1", port: 3000 }];
+    expect(hasPendingPortKills(pending, "env_1")).toBe(true);
+    expect(hasPendingPortKills(pending, "env_2")).toBe(false);
+  });
+
+  it("treats pending inputs without environmentId as matching", () => {
+    expect(hasPendingPortKills([{ port: 4000 }], "env_2")).toBe(true);
+  });
+});
+
 describe("formatStopAllButtonTitle", () => {
+  it("returns fallback copy when empty", () => {
+    expect(formatStopAllButtonTitle([])).toBe("No listening ports to stop");
+  });
+
+  it("uses singular port for 1 listener", () => {
+    expect(formatStopAllButtonTitle([makePort({ port: 3000 })])).toBe(
+      "Stop all 1 listening port (:3000)",
+    );
+  });
+
   it("lists all ports when 6 or fewer", () => {
     const ports = [3000, 5173, 8080].map((port) => makePort({ port }));
     expect(formatStopAllButtonTitle(ports)).toBe(
-      "Force kill all 3 listening ports (:3000, :5173, :8080)",
+      "Stop all 3 listening ports (:3000, :5173, :8080)",
     );
   });
 
@@ -217,8 +247,58 @@ describe("formatStopAllButtonTitle", () => {
       makePort({ port }),
     );
     expect(formatStopAllButtonTitle(ports)).toBe(
-      "Force kill all 8 listening ports (:3000, :3001, :3002, :3003, :3004, :3005, +2 more)",
+      "Stop all 8 listening ports (:3000, :3001, :3002, :3003, :3004, :3005, +2 more)",
     );
+  });
+});
+
+describe("formatKillResultError", () => {
+  it("returns explicit error text when present", () => {
+    expect(
+      formatKillResultError({
+        error: "  Permission denied  ",
+        remainingPids: [100],
+      }),
+    ).toBe("Permission denied");
+  });
+
+  it("formats singular remaining PID when error is null", () => {
+    expect(
+      formatKillResultError({
+        error: null,
+        remainingPids: [4242],
+      }),
+    ).toBe("Still listening (PID 4242)");
+  });
+
+  it("formats plural remaining PIDs when error is empty", () => {
+    expect(
+      formatKillResultError({
+        error: "   ",
+        remainingPids: [4242, 4243],
+      }),
+    ).toBe("Still listening (PIDs 4242, 4243)");
+  });
+
+  it("falls back to generic copy when no error or remaining PIDs", () => {
+    expect(
+      formatKillResultError({
+        error: null,
+        remainingPids: [],
+      }),
+    ).toBe("Could not stop listening process");
+  });
+});
+
+describe("formatKillException", () => {
+  it("extracts message from Error instances", () => {
+    expect(formatKillException(new Error("RPC timeout"))).toBe("RPC timeout");
+  });
+
+  it("stringifies non-Error values and falls back on blank strings", () => {
+    expect(formatKillException("network down")).toBe("network down");
+    expect(formatKillException("   ")).toBe("Failed to stop port");
+    expect(formatKillException(new Error(""))).toBe("Failed to stop port");
   });
 });
 
@@ -258,5 +338,41 @@ describe("summarizeKillFailures", () => {
       ports: [3000, 8080],
       message: "2 ports could not be stopped (Permission denied)",
     });
+  });
+});
+
+describe("partitionPorts & internal tooltip", () => {
+  it("splits workspace ports and view-only internal ports without mutating input", () => {
+    const input = [
+      makePort({ port: 3000, processName: "next-server", internal: false }),
+      makePort({ port: 5173, processName: "vite" }),
+      makePort({ port: 50583, processName: "pi", internal: true }),
+      makePort({ port: 62645, processName: "agy_acp_server.par", internal: true }),
+    ];
+
+    const { workspace, internal } = partitionPorts(input);
+    expect(workspace.map((p) => p.port)).toEqual([3000, 5173]);
+    expect(internal.map((p) => p.port)).toEqual([50583, 62645]);
+  });
+
+  it("renders view-only status line in tooltip for internal ports", () => {
+    const tooltip = formatPortTooltip(
+      makePort({
+        port: 50583,
+        pid: 9001,
+        pids: [9001],
+        processName: "pi",
+        command: "pi",
+        addresses: ["127.0.0.1"],
+        matchedBy: "cwd",
+        orphaned: false,
+        internal: true,
+      }),
+    );
+
+    expect(tooltip).toContain(
+      "Status: internal (agent/IDE/app — view-only, cannot be stopped)",
+    );
+    expect(tooltip).not.toContain("orphaned");
   });
 });

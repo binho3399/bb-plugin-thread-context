@@ -1,4 +1,4 @@
-import type { RepoPort } from "./contract";
+import type { KillPortResult, RepoPort } from "./contract";
 
 export const PORT_PREVIEW_LIMIT = 3;
 
@@ -6,6 +6,25 @@ export interface VisiblePortsResult<T> {
   visible: T[];
   hiddenCount: number;
   hasToggle: boolean;
+}
+
+export interface PartitionedPorts {
+  workspace: RepoPort[];
+  internal: RepoPort[];
+}
+
+/**
+ * Splits discovered ports into stoppable workspace dev servers and
+ * view-only internal ports (coding agents, ACP bridges, IDEs, desktop/VM apps).
+ */
+export function partitionPorts(ports: readonly RepoPort[]): PartitionedPorts {
+  const workspace: RepoPort[] = [];
+  const internal: RepoPort[] = [];
+  for (const port of ports) {
+    if (port.internal) internal.push(port);
+    else workspace.push(port);
+  }
+  return { workspace, internal };
 }
 
 /**
@@ -48,7 +67,9 @@ export function formatPortTooltip(port: RepoPort): string {
 
   lines.push(`Matched by: ${port.matchedBy}`);
 
-  if (port.orphaned) {
+  if (port.internal) {
+    lines.push("Status: internal (agent/IDE/app — view-only, cannot be stopped)");
+  } else if (port.orphaned) {
     lines.push("Status: orphaned (parent process exited — running detached)");
   }
 
@@ -61,13 +82,13 @@ export function formatPortTooltip(port: RepoPort): string {
 }
 
 /**
- * Formats the accessible tooltip for a port's Force-kill / Stop button.
+ * Formats the accessible tooltip for a port's Stop button.
  */
 export function formatKillButtonTitle(port: RepoPort): string {
   const pids = port.pids.length > 0 ? port.pids : [port.pid];
   const pidPart =
     pids.length > 1 ? `PIDs ${pids.join(", ")}` : `PID ${pids[0]}`;
-  return `Force kill port :${port.port} (${pidPart})`;
+  return `Stop port :${port.port} (${pidPart})`;
 }
 
 /**
@@ -78,7 +99,31 @@ export function formatStopAllButtonTitle(ports: readonly RepoPort[]): string {
   const preview = ports.slice(0, 6).map((p) => `:${p.port}`);
   const suffix =
     ports.length > preview.length ? `, +${ports.length - preview.length} more` : "";
-  return `Force kill all ${ports.length} listening ports (${preview.join(", ")}${suffix})`;
+  const noun = ports.length === 1 ? "port" : "ports";
+  return `Stop all ${ports.length} listening ${noun} (${preview.join(", ")}${suffix})`;
+}
+
+/**
+ * Formats a human-readable error message for an unsuccessful killPort result.
+ */
+export function formatKillResultError(
+  result: Pick<KillPortResult, "error" | "remainingPids">,
+): string {
+  const errorText = result.error?.trim();
+  if (errorText) return errorText;
+  if (result.remainingPids.length > 0) {
+    const label = result.remainingPids.length > 1 ? "PIDs" : "PID";
+    return `Still listening (${label} ${result.remainingPids.join(", ")})`;
+  }
+  return "Could not stop listening process";
+}
+
+/**
+ * Extracts a concise message from a rejected killPort RPC call.
+ */
+export function formatKillException(err: unknown): string {
+  const message = (err instanceof Error ? err.message : String(err)).trim();
+  return message || "Failed to stop port";
 }
 
 export interface PortKillFailure {
@@ -131,5 +176,18 @@ export function isPortKilling(
       (environmentId === undefined ||
         input.environmentId === undefined ||
         input.environmentId === environmentId),
+  );
+}
+
+/**
+ * Returns true if any killPort mutation is currently in flight for `environmentId`.
+ */
+export function hasPendingPortKills(
+  pendingInputs: readonly { port: number; environmentId?: string }[],
+  environmentId: string,
+): boolean {
+  return pendingInputs.some(
+    (input) =>
+      input.environmentId === undefined || input.environmentId === environmentId,
   );
 }

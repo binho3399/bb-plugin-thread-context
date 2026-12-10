@@ -11,8 +11,10 @@ listening TCP ports belonging to that thread's repository:
   machine alongside the total open thread count.
 - A Workspace ports list scoped to the thread's active workspace, showing up to
   three listening ports with a `See more` toggle to reveal the rest, an `orphan`
-  badge when a server's parent process has exited, a `Stop` action per port, and
-  a `Stop all` action when multiple ports are listening.
+  badge when a server's parent process has exited, a `Stop` action per port, a
+  `Stop all` action when multiple ports are listening, and an optional
+  view-only `Show internal` toggle to inspect protected agent, IDE, or desktop
+  app ports without exposing stop controls.
 
 Metrics and listening ports refresh every two seconds while visible (and keep
 polling at a slower cadence in the background, refreshing immediately on focus).
